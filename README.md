@@ -326,29 +326,42 @@ serve a different conversation has to throw its cache away and read the new prom
 A Hermes prompt is big: the system prompt, the tools and skills come to 12-20K tokens before anyone
 says anything, and at ~550 tokens a second that's **20-40 seconds** to read.
 
-So:
+So the two slots are split by who's talking:
 
-| Slot | Main conversations | Background jobs |
-| --- | --- | --- |
-| 0 | Telegram and the desktop app (both people) | the voice agent's |
-| 1 | the speakers | the chat agents' |
+| Slot | Who talks on it |
+| --- | --- |
+| 0 | The chats: Telegram and the desktop app, for both people |
+| 1 | The speakers |
 
 The speakers get a slot to themselves so they're always ready: nobody waits 30 s after saying the
-wake word. Hermes' background jobs (titling a chat, compressing a long one, the memory plugin
-learning from a conversation, the gym tracker's filing helper) are pinned to the *other* slot from
-their agent's conversations, set per task under `auxiliary:` in each profile:
+wake word.
+
+### Where background jobs go
+
+Hermes also runs small jobs alongside a conversation: titling a chat, compressing a long one, the
+memory plugin learning from what was said, the gym tracker's filing helper. Each of those is sent to
+the *other* slot from the conversation it's working for:
+
+- the chats' background jobs run on slot 1;
+- the speakers' background jobs run on slot 0.
+
+Otherwise a job would land on its own conversation's slot and knock it out while the conversation was
+still going. The cost is that the other slot gets bumped now and then; the prompt cache plugin puts
+that slot's own start back about 20 seconds after it goes quiet.
+
+This is set per task under `auxiliary:` in each profile:
 
 ```yaml
+# in the chat profiles (their conversations use slot 0)
 auxiliary:
   title_generation:
-    extra_body: {id_slot: 1}     # in the chat profiles; 0 in the voice profile
+    extra_body: {id_slot: 1}
   compression:
     extra_body: {id_slot: 1}
   # ... and so on for each task
-```
 
-That way a background job never knocks out the conversation it's working for while that conversation
-is still going.
+# in the voice profile (its conversations use slot 1), the same tasks get id_slot: 0
+```
 
 Two slots of 80K each, rather than three or four smaller ones, because a slot is only worth having if
 its prompt stays put, and 80K leaves plenty of room above a 20K start for a long chat.
