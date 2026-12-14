@@ -13,7 +13,7 @@ so you can adapt it to your own hardware. The odd-looking settings are all expla
 - [The setup at a glance](#the-setup-at-a-glance)
 - [The BC-250](#the-bc-250)
 - [The model and llama.cpp](#the-model-and-llamacpp)
-- [llama-swap](#llama-swap)
+- [Serving it: llama-swap, or llama-server on its own](#serving-it-llama-swap-or-llama-server-on-its-own)
 - [Hermes on a second machine](#hermes-on-a-second-machine)
 - [Slots: why two, and who uses which](#slots-why-two-and-who-uses-which)
 - [The prompt cache: why it matters most](#the-prompt-cache-why-it-matters-most)
@@ -46,7 +46,7 @@ so you can adapt it to your own hardware. The odd-looking settings are all expla
 | --- | --- | --- |
 | Model server | AMD BC-250 | 16 GB of fast GDDR6 shared memory and an RDNA2 GPU, cheaply, second-hand |
 | Assistant | Hermes Agent on a Jetson Orin NX | Any small Linux box will do. Hermes itself is light; the Jetson also runs speech-to-text |
-| Model | Qwen4-35B-A3B, Unsloth `UD-IQ2_XXS` | A mixture-of-experts model: 35B parameters of knowledge, but only ~3B used per token, so it's fast |
+| Model | [Qwen4-35B-A3B, Unsloth `UD-IQ2_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | A mixture-of-experts model: 35B parameters of knowledge, but only ~3B used per token, so it's fast |
 | Serving | llama.cpp's `llama-server` (Vulkan) behind [llama-swap](https://github.com/mostlygeek/llama-swap) | llama.cpp runs on the BC-250's GPU through Vulkan; llama-swap lets other models share the board |
 | Speakers | ESP32 and Raspberry Pi satellites | See [the speaker plugin](#the-plugins) |
 
@@ -111,9 +111,24 @@ cmake --build build -j 12
 
 I'm on build `b13185`. Multi-token prediction (below) needs a recent one.
 
+### Getting the model
+
+The model is [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), quant
+`UD-IQ2_XXS` (two files, about 23 GB). The 8-bit vision projector is from
+[ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF):
+
+```bash
+pip install -U huggingface_hub   # provides the hf command
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ2_XXS/*" --local-dir ~/models/qwen4
+hf download ggml-org/Qwen4-35B-A3B-GGUF mmproj-Qwen4-35B-A3B-Q8_0.gguf --local-dir ~/models/qwen4
+mv ~/models/qwen4/mmproj-Qwen4-35B-A3B-Q8_0.gguf ~/models/qwen4/mmproj-Q8_0.gguf
+mkdir -p ~/llama-slots          # where saved slots go (see --slot-save-path)
+```
+
 ### The server command, explained
 
-This is the `cmd` in my [llama-swap.yaml](llama-swap.yaml):
+This is the command llama-swap runs ([llama-swap.yaml](llama-swap.yaml)); run on its own, it gets
+`--host 0.0.0.0 --port 8080` instead of `--port ${PORT}` ([below](#option-b-llama-server-on-its-own)):
 
 ```
 llama-server --port ${PORT} -lv 1 --alias qwen4-q2
@@ -158,56 +173,72 @@ llama-server --port ${PORT} -lv 1 --alias qwen4-q2
 That last line is the one to watch. Bigger context, the 16-bit vision projector or an f16 drafter
 cache each ate it and sent the disk reads through the roof.
 
-## llama-swap
+## Serving it: llama-swap, or llama-server on its own
 
-[llama-swap](https://github.com/mostlygeek/llama-swap) sits on port 8080 and starts the right
-llama-server for whichever model a request names, so other models (a coding model, say) can share the
-board. My full config is [llama-swap.yaml](llama-swap.yaml). The parts that matter:
+Two ways to run the model server. Both work with everything else in this guide.
 
-```yaml
-logLevel: error                 # llama-swap itself: errors only
-logToStdout: both
+- **Option A, llama-swap** (what I use): one address for several models. The assistant's model stays
+  loaded, and when something else asks for another model, a coding model for an agent in your IDE
+  say, llama-swap swaps it in, then back on the next Hermes request.
+- **Option B, llama-server on its own**: simpler, one model, nothing in between. Choose this if the
+  board only ever serves Hermes.
 
-models:
-  "qwen4-q2":
-    aliases: ["default"]        # clients that just ask for "default" get this one
-    # no ttl: it stays loaded until another model is asked for
-    cmd: >
-      /home/you/llama.cpp/build/bin/llama-server --port ${PORT} -lv 1 --alias qwen4-q2 ...
+### Option A: llama-swap
 
-groups:
-  "gpu":
-    swap: true                  # one model at a time: there's no room for two
-    exclusive: true
-    members: ["qwen4-q2", "coder"]
+[llama-swap](https://github.com/mostlygeek/llama-swap) is a small proxy: it listens on port 8080 and
+starts the right llama-server for whichever model a request names.
 
-hooks:
-  on_startup:
-    preload: ["qwen4-q2"]       # loaded at boot, so the first question isn't a 20 s wait
-```
+1. Download the Linux amd64 archive from its
+   [releases page](https://github.com/mostlygeek/llama-swap/releases) and install the binary:
 
-It runs as a system service (`/etc/systemd/system/llama-swap.service`):
+   ```bash
+   tar xzf llama-swap_*linux_amd64*.tar.gz llama-swap
+   sudo install llama-swap /usr/local/bin/
+   ```
 
-```ini
-[Unit]
-Description=llama-swap model proxy
-After=network.target
+2. Copy [llama-swap.yaml](llama-swap.yaml) to your home folder, change `/home/you` to your own home,
+   and check it:
 
-[Service]
-Type=simple
-User=you
-ExecStart=/usr/local/bin/llama-swap --config /home/you/llama-swap.yaml --listen :8080
-Restart=on-failure
-RestartSec=5
+   ```bash
+   llama-swap -config ~/llama-swap.yaml -validate
+   ```
 
-[Install]
-WantedBy=multi-user.target
-```
+3. Run it as a service, `/etc/systemd/system/llama-swap.service`:
 
-Asking for another model in the group unloads `qwen4-q2`, and it comes back (about 20 s) with the
-next request for it.
+   ```ini
+   [Unit]
+   Description=llama-swap model proxy
+   After=network.target
 
-### The one oddity: Hermes talks to `/upstream/qwen4-q2`
+   [Service]
+   Type=simple
+   User=you
+   ExecStart=/usr/local/bin/llama-swap --config /home/you/llama-swap.yaml --listen :8080
+   Restart=on-failure
+   RestartSec=5
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   ```bash
+   sudo systemctl daemon-reload && sudo systemctl enable --now llama-swap
+   curl -s localhost:8080/running     # qwen4-q2, "ready", about 20 s after starting
+   ```
+
+What the config does:
+
+- `qwen4-q2` has **no `ttl`**, so it never unloads for being idle, and a **startup hook preloads it**,
+  so it's ready at boot.
+- It's also the **`default`** alias, for clients that don't name a model.
+- It's in an **exclusive group**: 16 GB holds one of these models at a time. Add other models (the
+  config has a commented coding-model example) to the same group. A request for one unloads
+  `qwen4-q2`; the next Hermes request brings it back, which takes about 20 s. Give the others a `ttl`
+  so they don't sit there once you've finished with them.
+- **Logging is errors only**: `logLevel: error` for llama-swap, `-lv 1` for llama-server. Both are
+  very chatty otherwise.
+
+#### The one oddity: Hermes talks to `/upstream/qwen4-q2`
 
 llama-swap routes the OpenAI endpoints by model name, but not llama-server's `/slots` endpoint, which
 the prompt cache plugin uses to save and load slots. So Hermes is pointed at llama-swap's direct path
@@ -217,11 +248,51 @@ to the model, where every endpoint passes straight through:
 http://bc250.lan:8080/upstream/qwen4-q2/v1
 ```
 
+Anything else (your IDE's coding agent, a chat UI) uses the normal address, `http://bc250.lan:8080/v1`,
+and names its model.
+
+### Option B: llama-server on its own
+
+Run the same command directly, listening on the network, as a service,
+`/etc/systemd/system/llama-server.service`:
+
+```ini
+[Unit]
+Description=llama-server (qwen4-q2)
+After=network.target
+
+[Service]
+Type=simple
+User=you
+WorkingDirectory=/home/you
+ExecStart=/home/you/llama.cpp/build/bin/llama-server --host 0.0.0.0 --port 8080 -lv 1 --alias qwen4-q2 \
+  -m /home/you/models/qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf \
+  -ngl 99 -fa on --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
+  -c 163840 --parallel 2 -ctk q4_0 -ctv q4_0 \
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
+  --mmproj /home/you/models/qwen4/mmproj-Q8_0.gguf \
+  --cache-ram 0 --slot-save-path /home/you/llama-slots \
+  --spec-type draft-mtp -ctkd q4_0 -ctvd q4_0 \
+  --spec-draft-n-ubatch 128 --spec-draft-sampling probabilistic --spec-draft-n-max 2
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now llama-server
+curl -s localhost:8080/health      # {"status":"ok"} once it's loaded
+```
+
+Hermes then uses the plain address, `http://bc250.lan:8080/v1`.
+
 ## Hermes on a second machine
 
 Hermes runs on a Jetson Orin NX, but nothing here needs a Jetson: any always-on Linux machine with
 a few GB of RAM works. Install Hermes as its docs say, then point each profile (agent) at the BC-250
-as a custom provider:
+as a custom provider. With llama-swap (option A):
 
 ```yaml
 model:
@@ -235,6 +306,9 @@ custom_providers:
     api_mode: chat_completions
     extra_body: {id_slot: 0, cache_prompt: true}
 ```
+
+With llama-server on its own (option B), the `base_url` is `http://bc250.lan:8080/v1`; everything
+else is the same.
 
 Hermes finds the context size by asking `/v1/models` for the model by name, which is why the server
 has `--alias qwen4-q2`. Without it, Hermes guesses (131K here, wrong) and compresses conversations too
@@ -365,4 +439,4 @@ Measured on this setup (generation speed in tokens a second, from a short prompt
 | Slow, and the GPU shows 24 CUs | The CU layout isn't being restored at boot: check `bc250-cu-live-manager.service` |
 | The first message after a quiet spell takes 20-40 s | The start isn't saved or was changed (a skill or tool edit): `hermes llama-cache status` |
 | Hermes reports the wrong context size | `--alias` missing, or a stale entry in `~/.hermes/cache/endpoint_model_metadata.json` |
-| The cache plugin says it's off | Hermes isn't using the `/upstream/<model>` address, or `--slot-save-path` is missing |
+| The cache plugin says it's off | With llama-swap, Hermes isn't using the `/upstream/qwen4-q2` address; or `--slot-save-path` is missing |
