@@ -1,0 +1,73 @@
+logLevel: error      # llama-swap itself: errors only (debug | info | warn | error)
+logToStdout: both    # proxy | upstream | both; each llama-server below logs errors only (-lv 1)
+
+models:
+  "qwen4-q2":  # Qwen4-35B-A3B UD-IQ2_XXS with MTP drafting; the household agents (Hermes), slots 0 and 1
+    aliases: ["default"]   # what a client gets when it asks for "default"
+    # no ttl: stays loaded. Hermes talks to it at /upstream/qwen4-q2 (slot save/restore need the direct path)
+    cmd: >
+      /home/you/llama.cpp/build/bin/llama-server --port ${PORT} -lv 1 --alias qwen4-q2 -m /home/you/models/qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
+      -ngl 99 -fa on --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU -c 163840
+      --parallel 2 -ctk q4_0 -ctv q4_0 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --mmproj /home/you/models/qwen4/mmproj-Q8_0.gguf
+      --cache-ram 0 --slot-save-path /home/you/llama-slots --spec-type draft-mtp -ctkd q4_0 -ctvd q4_0
+      --spec-draft-n-ubatch 128 --spec-draft-sampling probabilistic --spec-draft-n-max 2
+
+  "gemma-voice":  # this one we're trying to see if we can get bigger context without losing good cache reuse
+    cmd: >
+      /home/you/llama.cpp/build/bin/llama-server --port ${PORT} -lv 1
+      -hf unsloth/gemma-4-12b-it-GGUF:UD-Q4_K_XL --jinja
+      -np 3 -c 262144 --flash-attn on -ctk q4_0 -ctv q4_0
+      --cache-ram 0 --ctx-checkpoints 16 --checkpoint-min-step 2048
+      -b 2048 -ub 1024 -ngl 999
+      --temperature 1.0 --top-p 0.95 --top-k 64 --min-p 0.05
+
+  "gemma-voice-safe":  # this one is super fast, stable
+    ttl: 900
+    cmd: >
+      /home/you/llama.cpp/build/bin/llama-server --port ${PORT} -lv 1
+      -hf unsloth/gemma-4-12b-it-GGUF:UD-Q4_K_XL --jinja
+      -np 2 -c 49152 --flash-attn on -ctk q4_0 -ctv q4_0
+      --swa-full --cache-ram 0 --ctx-checkpoints 0
+      -b 2048 -ub 512 -ngl 999
+      --temperature 1.0 --top-p 0.95 --top-k 64 --min-p 0.05
+      --repeat-penalty 1.1 --repeat-last-n 256
+
+
+  "wibwob":
+    ttl: 900
+    cmd: >
+      /home/you/llama.cpp/build/bin/llama-server --port ${PORT} -lv 1
+      -hf unsloth/gemma-4-12b-it-GGUF:UD-Q4_K_XL --jinja --no-mmproj
+      -np 3 --kv-unified -c 98304 --flash-attn on -ctk q4_0 -ctv q4_0
+      --ctx-checkpoints 8 --cache-ram 8192
+      -b 2048 -ub 512 -ngl 999
+      --temperature 1.0 --top-p 0.95 --top-k 64 --min-p 0.05
+
+  "coder":
+    ttl: 900          # unload after 15 idle minutes
+    cmd: >
+      /home/you/llama.cpp/build/bin/llama-server --port ${PORT} -lv 1
+      -hf unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-IQ2_M --jinja
+      -np 1 -c 40960 --flash-attn on -ctk q8_0 -ctv q8_0
+      --cache-ram 0 -b 2048 -ub 512 -ngl 999
+      --temp 0.7 --top-p 0.8 --top-k 20 --repeat-penalty 1.05
+
+  "gemma-code":
+    ttl: 900
+    cmd: >
+      /home/you/llama.cpp/build/bin/llama-server --port ${PORT} -lv 1
+      -hf unsloth/gemma-4-12b-it-GGUF:UD-Q4_K_XL --jinja --no-mmproj
+      -np 1 -c 65536 --flash-attn on -ctk q4_0 -ctv q4_0
+      --swa-full --cache-ram 0 -b 2048 -ub 512 -ngl 999
+      --temperature 1.0 --top-p 0.95 --top-k 64 --min-p 0.05
+
+groups:
+  "gpu":
+    swap: true        # one at a time
+    exclusive: true
+    members: ["qwen4-q2", "gemma-voice", "gemma-voice-safe", "coder", "gemma-code", "wibwob"]
+
+hooks:
+  on_startup:
+    preload:
+      - "qwen4-q2"

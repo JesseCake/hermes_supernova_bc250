@@ -1,0 +1,368 @@
+# A home AI assistant on an AMD BC-250
+
+How I run a household voice and chat assistant on cheap second-hand hardware. The brains are a 35B
+model on an AMD BC-250 board; the assistant is [Hermes Agent](https://github.com/NousResearch/hermes-agent)
+on a small machine next to it; the house talks to it through smart speakers, Telegram and the desktop
+app. Nothing goes to the cloud.
+
+This is a write-up of one working setup, not an installer. Each section says what I did and **why**,
+so you can adapt it to your own hardware. The odd-looking settings are all explained.
+
+## Contents
+
+- [The setup at a glance](#the-setup-at-a-glance)
+- [The BC-250](#the-bc-250)
+- [The model and llama.cpp](#the-model-and-llamacpp)
+- [llama-swap](#llama-swap)
+- [Hermes on a second machine](#hermes-on-a-second-machine)
+- [Slots: why two, and who uses which](#slots-why-two-and-who-uses-which)
+- [The prompt cache: why it matters most](#the-prompt-cache-why-it-matters-most)
+- [The plugins](#the-plugins)
+- [Numbers](#numbers)
+- [Things I tried that didn't pay off](#things-i-tried-that-didnt-pay-off)
+- [Troubleshooting](#troubleshooting)
+
+## The setup at a glance
+
+```
+ speakers (ESP32 / Pi)          phone (Telegram)        desktop app
+          \                          |                      /
+           \                         |                     /
+        ┌───────────────────────────────────────────────────────┐
+        │  Hermes Agent gateway  (Jetson Orin NX, 16 GB)         │
+        │  speech-to-text (Parakeet), text-to-speech (Piper),    │
+        │  plugins: speakers, memory, prompt cache, lists, ...   │
+        └───────────────────────────────────────────────────────┘
+                                   │  OpenAI-style API over the LAN
+                                   ▼
+        ┌───────────────────────────────────────────────────────┐
+        │  AMD BC-250  (16 GB shared memory, Vulkan)             │
+        │  llama-swap :8080  →  llama-server "qwen4-q2"          │
+        │  Qwen4-35B-A3B, 2-bit, MTP drafting, 2 slots x 80K     │
+        └───────────────────────────────────────────────────────┘
+```
+
+| Part | What | Why |
+| --- | --- | --- |
+| Model server | AMD BC-250 | 16 GB of fast GDDR6 shared memory and an RDNA2 GPU, cheaply, second-hand |
+| Assistant | Hermes Agent on a Jetson Orin NX | Any small Linux box will do. Hermes itself is light; the Jetson also runs speech-to-text |
+| Model | Qwen4-35B-A3B, Unsloth `UD-IQ2_XXS` | A mixture-of-experts model: 35B parameters of knowledge, but only ~3B used per token, so it's fast |
+| Serving | llama.cpp's `llama-server` (Vulkan) behind [llama-swap](https://github.com/mostlygeek/llama-swap) | llama.cpp runs on the BC-250's GPU through Vulkan; llama-swap lets other models share the board |
+| Speakers | ESP32 and Raspberry Pi satellites | See [the speaker plugin](#the-plugins) |
+
+Splitting the two jobs over two machines means the BC-250 gives all of its memory to the model, and
+the assistant, its databases and speech processing never compete with it.
+
+## The BC-250
+
+The BC-250 is a board AMD made for crypto mining, built around a cut-down PlayStation 5 APU (codename
+Cyan Skillfish, `gfx1013`): 6 Zen 2 cores (12 threads), an RDNA2 GPU, and 16 GB of GDDR6 shared by
+both. They turn up cheaply second-hand. It needs its own power supply and good airflow: it's a bare
+board made for a rack.
+
+GDDR6 is the point. Generating text is limited by how fast the weights can be read from memory, and
+graphics memory is several times faster than the DDR in a typical mini PC.
+
+### Making the most of it
+
+I run Ubuntu 26.04 (kernel 7.0) with Mesa's RADV Vulkan driver. On top of that, from the BC-250
+community:
+
+| Tool | What it does here |
+| --- | --- |
+| [bc250_memcfg](https://github.com/fanoush/bc250_memcfg) | Sets the firmware's fixed VRAM carve-out to the minimum, 512 MB (`UMA_SIZE 512`). The GPU doesn't need it: it maps ordinary system memory instead (below), so every other megabyte stays usable by both |
+| [bc250-cu-live-manager](https://github.com/WinnieLV/bc250-cu-live-manager) | Turns on all 40 of the GPU's compute units (24 are enabled from the factory) and reapplies that at boot. See also [bc250-40cu-unlock](https://github.com/duggasco/bc250-40cu-unlock), which explains the registers and measured about 1.6x faster prompt processing |
+| [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) | Adjusts the GPU clock with load (the stock firmware doesn't). I cap it at 1850 MHz: past that it runs hot for little gain |
+
+### Kernel parameters: letting the GPU use (almost) all the memory
+
+```
+amdgpu.gttsize=14750 ttm.pages_limit=3959290 ttm.page_pool_size=3959290
+```
+
+Linux sees about 14.35 GiB of the 16 GB (the rest is the 512 MB carve-out and firmware). By default
+the GPU may only map half of system memory, which would cap the model at about 7 GB. These raise the
+limit: `amdgpu.gttsize` (in MiB) is how much the GPU may map, and the two `ttm` settings (in 4 KiB
+pages, about 15 GB) let the memory manager hand that much over. Add them to `GRUB_CMDLINE_LINUX_DEFAULT`
+in `/etc/default/grub`, run `sudo update-grub` and reboot.
+
+I also keep a 4 GB swap file, as a cushion rather than something that should be used.
+
+## The model and llama.cpp
+
+### Why a 2-bit 35B model rather than a 4-bit small one
+
+On 16 GB the choice is roughly a 9-14B model at 4 bits or a 30B+ mixture-of-experts model at 2-3
+bits. For an assistant that has to call tools reliably, follow long instructions and keep track of a
+conversation, the large model at low precision behaves noticeably better than the small one at high
+precision. Unsloth's "dynamic" quants (`UD-`) keep the most sensitive layers at higher precision,
+which is what makes 2-bit usable at all.
+
+Because only ~3B parameters are active per token, it also generates as fast as a small dense model:
+65-90 tokens a second here.
+
+### Building llama.cpp
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+cmake -B build -DGGML_VULKAN=ON -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 12
+```
+
+I'm on build `b13185`. Multi-token prediction (below) needs a recent one.
+
+### The server command, explained
+
+This is the `cmd` in my [llama-swap.yaml](llama-swap.yaml):
+
+```
+llama-server --port ${PORT} -lv 1 --alias qwen4-q2
+  -m Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
+  -ngl 99 -fa on
+  --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU
+  -c 163840 --parallel 2 -ctk q4_0 -ctv q4_0
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+  --mmproj mmproj-Q8_0.gguf
+  --cache-ram 0 --slot-save-path /home/you/llama-slots
+  --spec-type draft-mtp -ctkd q4_0 -ctvd q4_0
+  --spec-draft-n-ubatch 128 --spec-draft-sampling probabilistic --spec-draft-n-max 2
+```
+
+| Setting | Why |
+| --- | --- |
+| `-ngl 99 -fa on` | Every layer on the GPU; flash attention, which uses less memory for long contexts |
+| `-ot per_layer_token_embd=CPU` | **The trick that makes it fit.** This model has a per-layer token embedding table of about 11.5 GB (the second GGUF file is mostly that). It's a lookup table, not maths: each token only needs its own rows. Kept on the CPU side, it's never copied into GPU memory |
+| `--load-mode mmap --lazy-mode on` | The table is read from the SSD as it's needed rather than loaded up front, and Linux keeps the rows in use in its page cache. In normal use this reads 5-10 MB/s from disk. It needs an SSD, and it needs free memory for the page cache: when memory runs short, reads jump to hundreds of MB/s and everything crawls (see [Troubleshooting](#troubleshooting)) |
+| `-c 163840 --parallel 2` | Two slots of 80K tokens each ([why two](#slots-why-two-and-who-uses-which)). The total context is split evenly between the slots |
+| `-ctk q4_0 -ctv q4_0` | The KV cache (the model's working memory for a conversation) at 4 bits. This model only keeps a KV cache in 10 of its 41 layers (the rest are a recurrent kind), so at 4 bits a token costs about 6 KB, and 160K tokens fit in about 1 GB. I haven't noticed a quality cost |
+| `--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0` | The model's recommended sampling. Hermes doesn't send its own, so these apply |
+| `--mmproj mmproj-Q8_0.gguf` | The vision part, so the agents can look at photos. The 8-bit version (from `ggml-org`) instead of the 16-bit one saves about 300 MB, which this setup needs |
+| `--cache-ram 0` | Turns off llama-server's own prompt cache in system RAM. Memory is too tight for it, and the [prompt cache plugin](#the-prompt-cache-why-it-matters-most) does the job from the SSD instead |
+| `--slot-save-path` | Where slots can be saved to and loaded from. The prompt cache plugin needs this |
+| `--spec-type draft-mtp` | **Multi-token prediction.** The model has a small extra layer trained to guess the next couple of tokens; the main model checks the guesses in one go, and every correct guess is a token for free. About 30% faster for lists and code, a little for chat |
+| `-ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 128` | The drafter's own KV cache at 4 bits and a small batch. At the defaults its buffers didn't fit and the server failed to start |
+| `--spec-draft-sampling probabilistic --spec-draft-n-max 2` | Guess at most 2 tokens, sampled the way the main model samples. With greedy guesses and temperature 1.0, chat was 10% *slower* than without MTP: too many guesses were thrown away |
+| `-lv 1` | Log errors only. llama-server is very chatty by default |
+| `--alias qwen4-q2` | The name `/v1/models` reports. Hermes matches it to find the context size ([below](#hermes-on-a-second-machine)) |
+
+### Where the memory goes
+
+| | |
+| --- | --- |
+| Model weights on the GPU (the first GGUF file) | ~12 GB |
+| KV cache, 2 x 80K at 4 bits, plus the drafter's | about 1 GB |
+| Vision projector (8-bit) | ~0.6 GB |
+| Compute buffers | the rest |
+| Free for the page cache (the embedding table) | ~500 MB after loading |
+
+That last line is the one to watch. Bigger context, the 16-bit vision projector or an f16 drafter
+cache each ate it and sent the disk reads through the roof.
+
+## llama-swap
+
+[llama-swap](https://github.com/mostlygeek/llama-swap) sits on port 8080 and starts the right
+llama-server for whichever model a request names, so other models (a coding model, say) can share the
+board. My full config is [llama-swap.yaml](llama-swap.yaml). The parts that matter:
+
+```yaml
+logLevel: error                 # llama-swap itself: errors only
+logToStdout: both
+
+models:
+  "qwen4-q2":
+    aliases: ["default"]        # clients that just ask for "default" get this one
+    # no ttl: it stays loaded until another model is asked for
+    cmd: >
+      /home/you/llama.cpp/build/bin/llama-server --port ${PORT} -lv 1 --alias qwen4-q2 ...
+
+groups:
+  "gpu":
+    swap: true                  # one model at a time: there's no room for two
+    exclusive: true
+    members: ["qwen4-q2", "coder"]
+
+hooks:
+  on_startup:
+    preload: ["qwen4-q2"]       # loaded at boot, so the first question isn't a 20 s wait
+```
+
+It runs as a system service (`/etc/systemd/system/llama-swap.service`):
+
+```ini
+[Unit]
+Description=llama-swap model proxy
+After=network.target
+
+[Service]
+Type=simple
+User=you
+ExecStart=/usr/local/bin/llama-swap --config /home/you/llama-swap.yaml --listen :8080
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Asking for another model in the group unloads `qwen4-q2`, and it comes back (about 20 s) with the
+next request for it.
+
+### The one oddity: Hermes talks to `/upstream/qwen4-q2`
+
+llama-swap routes the OpenAI endpoints by model name, but not llama-server's `/slots` endpoint, which
+the prompt cache plugin uses to save and load slots. So Hermes is pointed at llama-swap's direct path
+to the model, where every endpoint passes straight through:
+
+```
+http://bc250.lan:8080/upstream/qwen4-q2/v1
+```
+
+## Hermes on a second machine
+
+Hermes runs on a Jetson Orin NX, but nothing here needs a Jetson: any always-on Linux machine with
+a few GB of RAM works. Install Hermes as its docs say, then point each profile (agent) at the BC-250
+as a custom provider:
+
+```yaml
+model:
+  default: qwen4-q2
+  provider: "custom:bc250-chat"
+
+custom_providers:
+  - name: bc250-chat
+    base_url: http://bc250.lan:8080/upstream/qwen4-q2/v1
+    model: qwen4-q2
+    api_mode: chat_completions
+    extra_body: {id_slot: 0, cache_prompt: true}
+```
+
+Hermes finds the context size by asking `/v1/models` for the model by name, which is why the server
+has `--alias qwen4-q2`. Without it, Hermes guesses (131K here, wrong) and compresses conversations too
+late. If you rename things, Hermes caches the model list in `~/.hermes/cache/endpoint_model_metadata.json`:
+delete the stale entries.
+
+I run three profiles: `default` (me, on Telegram and the desktop app), one for my partner, and
+`voice` for the speakers. The voice profile has `agent: reasoning_effort: none`: thinking out loud
+before answering adds seconds of silence that a voice conversation can't afford.
+
+## Slots: why two, and who uses which
+
+A slot is one conversation's place in llama-server, with its own KV cache. A slot that's asked to
+serve a different conversation has to throw its cache away and read the new prompt from the start.
+A Hermes prompt is big: the system prompt, the tools and skills come to 12-20K tokens before anyone
+says anything, and at ~550 tokens a second that's **20-40 seconds** to read.
+
+So:
+
+| Slot | Main conversations | Background jobs |
+| --- | --- | --- |
+| 0 | Telegram and the desktop app (both people) | the voice agent's |
+| 1 | the speakers | the chat agents' |
+
+The speakers get a slot to themselves so they're always ready: nobody waits 30 s after saying the
+wake word. Hermes' background jobs (titling a chat, compressing a long one, the memory plugin
+learning from a conversation, the gym tracker's filing helper) are pinned to the *other* slot from
+their agent's conversations, set per task under `auxiliary:` in each profile:
+
+```yaml
+auxiliary:
+  title_generation:
+    extra_body: {id_slot: 1}     # in the chat profiles; 0 in the voice profile
+  compression:
+    extra_body: {id_slot: 1}
+  # ... and so on for each task
+```
+
+That way a background job never knocks out the conversation it's working for while that conversation
+is still going.
+
+Two slots of 80K each, rather than three or four smaller ones, because a slot is only worth having if
+its prompt stays put, and 80K leaves plenty of room above a 20K start for a long chat.
+
+## The prompt cache: why it matters most
+
+Two slots still aren't enough on their own: two people chatting share slot 0, background jobs pass
+through slot 1, and every switch would mean another 20-40 s read. The
+[llama-cache plugin](https://github.com/JesseCake/hermes_llama_cache) fixes that:
+
+- **It makes the prompt start byte-identical every time.** Hermes puts changing details (the date,
+  for one) inside the system prompt, which defeats any cache; the plugin moves them out of the way.
+- **It saves each agent's start to the BC-250's SSD** once (a 450-525 MB file), and loads it back
+  into the slot in about **1 second** whenever another agent or job has used the slot since. 20-40
+  seconds becomes 1.
+- **It keeps slots primed.** When something else has used a slot and it's been quiet for 20 seconds,
+  it loads the slot's own agent back, so the next conversation finds it ready. The speakers also ask
+  for this on every hang-up.
+- **It saves a long conversation before another agent takes its slot**, and loads it back when it
+  carries on.
+- It recognises when llama-server's setup changes (context size, model, drafting) and forgets the
+  saved files that no longer fit, and it leaves llama-swap alone when another model is loaded.
+
+It's the single biggest difference to how this setup feels.
+
+## The plugins
+
+All are standalone Hermes plugins; each one's README explains how to install it.
+
+| Plugin | What it adds | How it helps on modest hardware |
+| --- | --- | --- |
+| [llama-cache](https://github.com/JesseCake/hermes_llama_cache) | The prompt cache above | Turns 20-40 s waits into about 1 s |
+| [Supernova satellite speakers](https://github.com/JesseCake/hermes_supernova_speaker_plugin) | Smart speakers as a Hermes platform: wake word, speech in and out, who's speaking, announcements, hanging up | Fast speech-to-text (NVIDIA Parakeet, about 0.1 s on the CPU) and sentence-by-sentence speech (Piper), so replies start talking before they're finished. Keeps the voice slot primed after each call |
+| [supernova-memory](https://github.com/JesseCake/hermes_supernova_memory) | Long-term memory per person plus a shared household one; recalls what's relevant before each reply, learns on its own | Recalls only what's relevant instead of stuffing every memory into the prompt, which would make the start change and grow |
+| [Named lists](https://github.com/JesseCake/hermes_named_lists) | Shopping lists and the like, personal or shared between agents | Small, exact tools: a 2-bit model is reliable with them |
+| [Recipes](https://github.com/JesseCake/hermes_recipes) | A household recipe book | |
+| [Gym tracker](https://github.com/JesseCake/hermes_gym_tracker) | An exercise log per person: "75 kg on chest flys" | Hard decisions (which exercise is this?) go to a small helper call on the background slot, so the conversation's slot isn't disturbed |
+| [PTV trains](https://github.com/JesseCake/hermes_ptv_melbourne) | Melbourne train times, written to be read aloud | |
+
+The speakers themselves:
+
+| Satellite | Hardware |
+| --- | --- |
+| [supernova_satellite_linux](https://github.com/JesseCake/supernova_satellite_linux) | A Raspberry Pi or any Linux box with a microphone and speaker; wake word |
+| [supernova-satellite-m5atomecho](https://github.com/JesseCake/supernova-satellite-m5atomecho) | M5Stack Atom Echo; press the button to talk |
+| [supernova-kincony-idf](https://github.com/JesseCake/supernova-kincony-idf) | KinCony board, ESP-IDF firmware |
+
+These grew out of [Supernova](https://github.com/JesseCake/supernova), the home-grown voice assistant
+they replace.
+
+## Numbers
+
+Measured on this setup (generation speed in tokens a second, from a short prompt):
+
+| | Chat (temp 1.0) | A list | Code |
+| --- | --- | --- | --- |
+| Without multi-token prediction | 64 | 64 | 64 |
+| With it (the settings above) | 67-73 | 84-87 | 89-92 |
+
+| | |
+| --- | --- |
+| Reading a prompt | ~550 tokens/s (13.9K tokens in 25 s) |
+| Loading a saved start from the SSD | 1.0-1.3 s for 11-21K tokens |
+| Saving a start | 2-2.5 s, 450-525 MB |
+| Loading the model (llama-swap start) | ~20 s |
+| Speech-to-text (Parakeet, on the Jetson's CPU) | ~0.1 s for a spoken command |
+
+## Things I tried that didn't pay off
+
+- **A bigger context.** 96K per slot fit, but left too little memory for the embedding table's page
+  cache: disk reads went from a few MB/s to hundreds and generation slowed to a crawl. 80K is the
+  balance.
+- **A unified KV cache** (`--kv-unified`), letting either slot use whatever the other doesn't. It
+  worked, but cost about 400 MB more memory than the split version whatever the per-slot cap, and
+  tripled the disk reads. Not worth it at this size.
+- **Greedy MTP drafting with 3 guesses.** Faster for code, slower for chat at temperature 1.0. Two
+  probabilistic guesses is better all round.
+- **Smaller KV formats** ("TurboQuant" and friends) need forks of llama.cpp; mainline's `q4_0` was
+  enough.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| Everything suddenly crawls, and `vmstat 2` shows `bi` (disk reads) in the hundreds of MB/s | Memory too tight for the embedding table's page cache. Drop the context, use the 8-bit vision projector, or check for something else using RAM |
+| llama-server fails to start with a Vulkan allocation error | A buffer didn't fit; usually the drafter's (`-ctkd`/`-ctvd q4_0`, `--spec-draft-n-ubatch 128`) or too much context |
+| The GPU only has ~7 GB | The kernel parameters above aren't applied: `cat /proc/cmdline` |
+| Slow, and the GPU shows 24 CUs | The CU layout isn't being restored at boot: check `bc250-cu-live-manager.service` |
+| The first message after a quiet spell takes 20-40 s | The start isn't saved or was changed (a skill or tool edit): `hermes llama-cache status` |
+| Hermes reports the wrong context size | `--alias` missing, or a stale entry in `~/.hermes/cache/endpoint_model_metadata.json` |
+| The cache plugin says it's off | Hermes isn't using the `/upstream/<model>` address, or `--slot-save-path` is missing |
