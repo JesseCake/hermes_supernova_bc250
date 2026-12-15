@@ -48,7 +48,7 @@ so you can adapt it to your own hardware. The odd-looking settings are all expla
 | Assistant | Hermes Agent on a Jetson Orin NX | Any small Linux box will do. Hermes itself is light; the Jetson also runs speech-to-text |
 | Model | [Qwen4-35B-A3B, Unsloth `UD-IQ2_XXS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | A mixture-of-experts model: 35B parameters of knowledge, but only ~3B used per token, so it's fast |
 | Serving | llama.cpp's `llama-server` (Vulkan) behind [llama-swap](https://github.com/mostlygeek/llama-swap) | llama.cpp runs on the BC-250's GPU through Vulkan; llama-swap lets other models share the board |
-| Speakers | ESP32 and Raspberry Pi satellites | See [the speaker plugin](#the-plugins) |
+| Speakers and phone | ESP32 and Raspberry Pi speakers, and the house phone through Asterisk | See [the intercom plugin](#the-plugins) |
 
 Splitting the two jobs over two machines means the BC-250 gives all of its memory to the model, and
 the assistant, its databases and speech processing never compete with it.
@@ -394,7 +394,7 @@ All are standalone Hermes plugins; each one's README explains how to install it.
 | Plugin | What it adds | How it helps on modest hardware |
 | --- | --- | --- |
 | [llama-cache](https://github.com/JesseCake/hermes_llama_cache) | The prompt cache above | Turns 20-40 s waits into about 1 s |
-| [Supernova satellite speakers](https://github.com/JesseCake/hermes_supernova_speaker_plugin) | Smart speakers as a Hermes platform: wake word, speech in and out, who's speaking, announcements, hanging up, and talking over it to interrupt | Fast speech-to-text (NVIDIA Parakeet, about 0.1 s on the CPU) and sentence-by-sentence speech (Piper), so replies start talking before they're finished. Keeps the voice slot primed after each call |
+| [Supernova intercom](https://github.com/JesseCake/hermes_supernova_intercom) | Smart speakers and phone lines as a Hermes platform: wake word or pick up the phone, speech in and out, who's speaking, announcements (it can ring you), hanging up, and talking over it to interrupt | Fast speech-to-text (NVIDIA Parakeet, about 0.1 s on the CPU) and sentence-by-sentence speech (Piper), so replies start talking before they're finished. Keeps the voice slot primed after each call |
 | [supernova-memory](https://github.com/JesseCake/hermes_supernova_memory) | Long-term memory per person plus a shared household one; recalls what's relevant before each reply, learns on its own | Recalls only what's relevant instead of stuffing every memory into the prompt, which would make the start change and grow |
 | [Named lists](https://github.com/JesseCake/hermes_named_lists) | Shopping lists and the like, personal or shared between agents | Small, exact tools: a 2-bit model is reliable with them |
 | [Recipes](https://github.com/JesseCake/hermes_recipes) | A household recipe book | |
@@ -403,11 +403,15 @@ All are standalone Hermes plugins; each one's README explains how to install it.
 
 The speakers themselves:
 
-| Satellite | Hardware |
+| Speaker | Hardware |
 | --- | --- |
 | [supernova_satellite_linux](https://github.com/JesseCake/supernova_satellite_linux) | A Raspberry Pi or any Linux box with a microphone and speaker; wake word. Ours uses a reSpeaker XVF3800 for echo cancellation (below) |
 | [supernova-satellite-m5atomecho](https://github.com/JesseCake/supernova-satellite-m5atomecho) | M5Stack Atom Echo; press the button to talk |
 | [supernova-kincony-idf](https://github.com/JesseCake/supernova-kincony-idf) | KinCony board, ESP-IDF firmware |
+
+A phone works too: an analogue phone on an ATA (ours is a Grandstream HT802) registers with Asterisk
+on the Jetson, and picking it up goes straight to the agent. The agent can ring it as well, to read
+out a reminder. Phones cancel their own line echo, so you can talk over the agent there too.
 
 These grew out of [Supernova](https://github.com/JesseCake/supernova), the home-grown voice assistant
 they replace.
@@ -431,7 +435,7 @@ with a person:
   goodbye: talking over "You're welcome!" keeps the conversation open.
 
 It's stricter than normal listening (0.3 s of clear speech), so a cough or a clatter in the kitchen
-doesn't stop it. To turn it on, set `echo_cancelling: true` in the satellite's `config.yaml`; the
+doesn't stop it. To turn it on, set `echo_cancelling: true` in the speaker's `config.yaml`; the
 speaker tells the plugin when it connects. Speakers without echo cancellation would hear their own
 voice and interrupt themselves, so they leave it off and stop with a button instead.
 
