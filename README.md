@@ -394,7 +394,7 @@ All are standalone Hermes plugins; each one's README explains how to install it.
 | Plugin | What it adds | How it helps on modest hardware |
 | --- | --- | --- |
 | [llama-cache](https://github.com/JesseCake/hermes_llama_cache) | The prompt cache above | Turns 20-40 s waits into about 1 s |
-| [Supernova satellite speakers](https://github.com/JesseCake/hermes_supernova_speaker_plugin) | Smart speakers as a Hermes platform: wake word, speech in and out, who's speaking, announcements, hanging up | Fast speech-to-text (NVIDIA Parakeet, about 0.1 s on the CPU) and sentence-by-sentence speech (Piper), so replies start talking before they're finished. Keeps the voice slot primed after each call |
+| [Supernova satellite speakers](https://github.com/JesseCake/hermes_supernova_speaker_plugin) | Smart speakers as a Hermes platform: wake word, speech in and out, who's speaking, announcements, hanging up, and talking over it to interrupt | Fast speech-to-text (NVIDIA Parakeet, about 0.1 s on the CPU) and sentence-by-sentence speech (Piper), so replies start talking before they're finished. Keeps the voice slot primed after each call |
 | [supernova-memory](https://github.com/JesseCake/hermes_supernova_memory) | Long-term memory per person plus a shared household one; recalls what's relevant before each reply, learns on its own | Recalls only what's relevant instead of stuffing every memory into the prompt, which would make the start change and grow |
 | [Named lists](https://github.com/JesseCake/hermes_named_lists) | Shopping lists and the like, personal or shared between agents | Small, exact tools: a 2-bit model is reliable with them |
 | [Recipes](https://github.com/JesseCake/hermes_recipes) | A household recipe book | |
@@ -405,12 +405,35 @@ The speakers themselves:
 
 | Satellite | Hardware |
 | --- | --- |
-| [supernova_satellite_linux](https://github.com/JesseCake/supernova_satellite_linux) | A Raspberry Pi or any Linux box with a microphone and speaker; wake word |
+| [supernova_satellite_linux](https://github.com/JesseCake/supernova_satellite_linux) | A Raspberry Pi or any Linux box with a microphone and speaker; wake word. Ours uses a reSpeaker XVF3800 for echo cancellation (below) |
 | [supernova-satellite-m5atomecho](https://github.com/JesseCake/supernova-satellite-m5atomecho) | M5Stack Atom Echo; press the button to talk |
 | [supernova-kincony-idf](https://github.com/JesseCake/supernova-kincony-idf) | KinCony board, ESP-IDF firmware |
 
 These grew out of [Supernova](https://github.com/JesseCake/supernova), the home-grown voice assistant
 they replace.
+
+### Talking over it, like a person
+
+The best upgrade for a speaker is a microphone with **echo cancellation**. Ours is a Seeed
+[reSpeaker XVF3800 USB 4-Mic Array](https://wiki.seeedstudio.com/respeaker_xvf3800_introduction/)
+on a Raspberry Pi. The speaker plays through the array too, so the chip knows exactly what it's
+playing and removes it from what the mics hear. What's left is the room, and you.
+
+That means the speaker can keep listening while it talks, so you can just cut in, the way you would
+with a person:
+
+- "...and the forecast for tomorrow is a high of twen-" "No, I meant Saturday." It stops within a
+  fraction of a second, and what you said becomes your next message. You don't have to repeat
+  yourself or wait for the wake word.
+- The agent is told it was interrupted (`[Interrupted your reply to say:]` in front of your
+  words), so it answers what you said instead of carrying on with the old reply.
+- It works over the greeting, if you start talking straight after the wake word, and over the
+  goodbye: talking over "You're welcome!" keeps the conversation open.
+
+It's stricter than normal listening (0.3 s of clear speech), so a cough or a clatter in the kitchen
+doesn't stop it. To turn it on, set `echo_cancelling: true` in the satellite's `config.yaml`; the
+speaker tells the plugin when it connects. Speakers without echo cancellation would hear their own
+voice and interrupt themselves, so they leave it off and stop with a button instead.
 
 ## Numbers
 
