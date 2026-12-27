@@ -195,7 +195,7 @@ llama-server --port ${PORT} -lv 1 --alias qwen4-q2
   --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU
   -c 163840 --parallel 2 -ctk q4_0 -ctv q4_0
   -ub 1024
-  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.01 --presence-penalty 1.5
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.01
   --mmproj mmproj-Q8_0.gguf
   --cache-ram 0 --slot-save-path /home/you/llama-slots
   --spec-type draft-mtp -ctkd q4_0 -ctvd q4_0
@@ -211,7 +211,7 @@ llama-server --port ${PORT} -lv 1 --alias qwen4-q2
 | `-ctk q4_0 -ctv q4_0` | The KV cache (the model's working memory for a conversation) at 4 bits. This model only keeps a KV cache in 10 of its 41 layers (the rest are a recurrent kind), so at 4 bits a token costs about 7.7 KB including the drafter's share, and 160K tokens fit in about 1.24 GB. I haven't noticed a quality cost |
 | `-ub 1024` | How many prompt tokens go through the GPU at once (default 512). Reads prompts about 13% faster for about 375 MB more memory. Bigger is no faster: [the measurements](#prompt-batch-size--ub) |
 | `--temp 1.0 --top-p 0.95 --top-k 20` | The model's recommended sampling for thinking mode. My Hermes profiles don't set their own, so these apply |
-| `--min-p 0.01 --presence-penalty 1.5` | [Unsloth's advice](https://unsloth.ai/docs/models/qwen4) for the smallest quants, this one included, which they found sometimes loop. I couldn't prove it helps: [the test](#looping-and-sampling) |
+| `--min-p 0.01` | Drops very unlikely tokens. Half of [Unsloth's advice](https://unsloth.ai/docs/models/qwen4) for the smallest quants, which they found sometimes loop. I dropped the other half, a presence penalty: [why](#looping-and-sampling) |
 | `--mmproj mmproj-Q8_0.gguf` | The vision part, so the agents can look at photos. The 8-bit version (from `ggml-org`) instead of the 16-bit one saves about 300 MB, which this setup needs |
 | `--cache-ram 0` | Turns off llama-server's own prompt cache in system RAM. Memory is too tight for it, and the [prompt cache plugin](#the-prompt-cache-why-it-matters-most) does the job from the SSD instead |
 | `--slot-save-path` | Where slots can be saved to and loaded from. The prompt cache plugin needs this |
@@ -332,7 +332,7 @@ ExecStart=/home/you/llama.cpp/build/bin/llama-server --host 0.0.0.0 --port 8080 
   -ngl 99 -fa on --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
   -c 163840 --parallel 2 -ctk q4_0 -ctv q4_0 \
   -ub 1024 \
-  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.01 --presence-penalty 1.5 \
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.01 \
   --mmproj /home/you/models/qwen4/mmproj-Q8_0.gguf \
   --cache-ram 0 --slot-save-path /home/you/llama-slots \
   --spec-type draft-mtp -ctkd q4_0 -ctvd q4_0 \
@@ -520,7 +520,7 @@ here ran the real llama-server command on a spare port with both slots, vision a
 | `-ub 2048` | Not run: by the trend it needs ~750 MB more than 1024, which isn't there | No |
 | `--spec-draft-n-ubatch 512` | 2.5% faster prompts for ~190 MB | No |
 | 98K context per slot | Loaded and passed a short benchmark, then crashed as the slots filled | No |
-| `--min-p 0.01 --presence-penalty 1.5` | No loops with or without it; ~3% slower | Yes, on Unsloth's advice |
+| `--min-p 0.01 --presence-penalty 1.5` | No loops with or without them; the penalty made spoken replies wordier | `min-p` only |
 | Vision on the CPU | Not run: it uses the same RAM | No |
 
 ### Prompt batch size (`-ub`)
@@ -597,9 +597,16 @@ thinking on and a limit of 4,000-6,000 tokens:
 Every puzzle answer was right with both; I didn't grade the meal plans. So I couldn't make it loop
 either way, and **this doesn't show that the change fixes looping**. The
 three unfinished runs were all the same meal-planning question, which ran into the token limit while
-still trying new combinations. I use the recommended settings because they're cheap. The model card
-warns that a high presence penalty can occasionally mix languages and slightly lower quality, so if
-tool calls or writing get worse, it's the first thing to remove. `--reasoning-budget N` is another
+still trying new combinations.
+
+I ran both settings for a few hours, then removed the penalty. It marks down any word used recently,
+and on the speakers that showed: replaying short time questions 96 times each way, replies averaged
+10.9 words with both settings against 7.7 before, with extras like "How can I help you today?". It
+didn't affect accuracy: 39 of 96 answers weren't the exact time, against 38 before, so that's the small
+quant's own weakness. I kept `min_p=0.01`, which made no difference in a smaller replay.
+
+If yours does loop, try `--presence-penalty 1.5`, or set it for one agent through `extra_body` in its
+Hermes config. `--reasoning-budget N` is another
 option for runaway thinking, since it caps it outright. I haven't tested it.
 
 ### Heat is the next limit
