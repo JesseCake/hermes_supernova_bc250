@@ -18,6 +18,7 @@ so you can adapt it to your own hardware. The odd-looking settings are all expla
 - [Slots: why two, and who uses which](#slots-why-two-and-who-uses-which)
 - [The prompt cache: why it matters most](#the-prompt-cache-why-it-matters-most)
 - [The plugins](#the-plugins)
+- [Tuning log: squeezing out the last drop](#tuning-log-squeezing-out-the-last-drop)
 - [Numbers](#numbers)
 - [Things I tried that didn't pay off](#things-i-tried-that-didnt-pay-off)
 - [Troubleshooting](#troubleshooting)
@@ -72,21 +73,78 @@ community:
 | --- | --- |
 | [bc250_memcfg](https://github.com/fanoush/bc250_memcfg) | Sets the firmware's fixed VRAM carve-out to the minimum, 512 MB (`UMA_SIZE 512`). The GPU doesn't need it: it maps ordinary system memory instead (below), so every other megabyte stays usable by both |
 | [bc250-cu-live-manager](https://github.com/WinnieLV/bc250-cu-live-manager) | Turns on all 40 of the GPU's compute units (24 are enabled from the factory) and reapplies that at boot. See also [bc250-40cu-unlock](https://github.com/duggasco/bc250-40cu-unlock), which explains the registers and measured about 1.6x faster prompt processing |
-| [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) | Adjusts the GPU clock with load (the stock firmware doesn't). I cap it at 1850 MHz: past that it runs hot for little gain |
+| [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) | Adjusts the GPU clock with load (the stock firmware doesn't). I cap it at 2000 MHz (960 mV). It throttles at 85 °C, and long prompts do reach that: see [heat](#heat-is-the-next-limit) |
 
 ### Kernel parameters: letting the GPU use (almost) all the memory
 
 ```
-amdgpu.gttsize=14750 ttm.pages_limit=3959290 ttm.page_pool_size=3959290
+amdgpu.gttsize=14750 ttm.pages_limit=3959290 ttm.page_pool_size=3959290 kho=off
 ```
 
-Linux sees about 14.35 GiB of the 16 GB (the rest is the 512 MB carve-out and firmware). By default
+With kdump removed and `kho=off` (both [below](#getting-512-mb-back-from-the-kernel)), Linux has
+15,205 MB of the 16,384 MB. By default
 the GPU may only map half of system memory, which would cap the model at about 7 GB. These raise the
 limit: `amdgpu.gttsize` (in MiB) is how much the GPU may map, and the two `ttm` settings (in 4 KiB
 pages, about 15 GB) let the memory manager hand that much over. Add them to `GRUB_CMDLINE_LINUX_DEFAULT`
 in `/etc/default/grub`, run `sudo update-grub` and reboot.
 
-I also keep a 4 GB swap file, as a cushion rather than something that should be used.
+I also keep a 4 GB swap file as a cushion. It can't rescue a model that's too big: the GPU's memory is
+effectively pinned, so the kernel can run out of RAM and kill llama-server with gigabytes of swap
+still free. I've seen exactly that.
+
+### Getting 512 MB back from the kernel
+
+Ubuntu had set aside 512 MB for `kdump`, which keeps a spare kernel in reserved memory to record a
+dump if the main one crashes. On this board that's worth more to the model. Check yours:
+
+```bash
+cat /sys/kernel/kexec_crash_size     # 536870912 = 512 MB reserved, 0 = none
+```
+
+**Do both of these steps before rebooting.** Doing only the first left me with *less* usable memory
+than I started with, and the model wouldn't load.
+
+1. Remove kdump. You lose the ability to capture kernel crash dumps:
+
+   ```bash
+   sudo apt purge kdump-tools linux-crashdump
+   ```
+
+2. Add `kho=off` to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then:
+
+   ```bash
+   sudo update-grub && sudo reboot
+   ```
+
+Afterwards:
+
+```bash
+cat /sys/kernel/kexec_crash_size     # 0
+grep -o kho=off /proc/cmdline        # kho=off
+grep CmaFree /proc/meminfo           # 0 kB
+free -m                              # total: 15205
+```
+
+**Why `kho=off`?** KHO (Kexec Handover) lets a kernel pass memory to the next one across a kexec, and
+it's on by default in this Ubuntu kernel. It tries to reserve scratch memory at boot. While kdump held
+its 512 MB, that attempt failed and KHO switched itself off
+(`KHO: Failed to reserve scratch area, disabling kexec handover` in the kernel log). With kdump gone it
+succeeded, and about 1.5 GB ended up in a contiguous-memory (CMA) pool that the GPU can't allocate
+from. `free` still counted it as free, so the box claimed 1.6 GB free while llama-server failed with
+Vulkan allocation errors and the OOM killer ran. What gave it away was `free_cma:389516` (pages) in the
+kernel's OOM report. With `kho=off` the pool is gone and the model loads.
+
+### Where all 16 GB goes
+
+| | MB | |
+| --- | --- | --- |
+| RAM shared by Linux and the GPU | 15,205 | Was 14,693 with kdump |
+| Fixed VRAM carve-out | 512 | Not wasted: the GPU fills about 500 MB of it |
+| Firmware | ~280 | |
+| Kernel and its page tables | ~390 | Mostly the ~1.6% of RAM Linux needs to keep track of every page |
+
+There's nothing big left to reclaim. No background service of any size is running, and raising
+`gttsize` doesn't create memory: the GPU peaks at about 14,240 MB, so RAM runs out before that limit.
 
 ## The model and llama.cpp
 
@@ -136,7 +194,8 @@ llama-server --port ${PORT} -lv 1 --alias qwen4-q2
   -ngl 99 -fa on
   --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU
   -c 163840 --parallel 2 -ctk q4_0 -ctv q4_0
-  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+  -ub 1024
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.01 --presence-penalty 1.5
   --mmproj mmproj-Q8_0.gguf
   --cache-ram 0 --slot-save-path /home/you/llama-slots
   --spec-type draft-mtp -ctkd q4_0 -ctvd q4_0
@@ -149,8 +208,10 @@ llama-server --port ${PORT} -lv 1 --alias qwen4-q2
 | `-ot per_layer_token_embd=CPU` | **The trick that makes it fit.** This model has a per-layer token embedding table of about 11.5 GB (the second GGUF file is mostly that). It's a lookup table, not maths: each token only needs its own rows. Kept on the CPU side, it's never copied into GPU memory |
 | `--load-mode mmap --lazy-mode on` | The table is read from the SSD as it's needed rather than loaded up front, and Linux keeps the rows in use in its page cache. In normal use this reads 5-10 MB/s from disk. It needs an SSD, and it needs free memory for the page cache: when memory runs short, reads jump to hundreds of MB/s and everything crawls (see [Troubleshooting](#troubleshooting)) |
 | `-c 163840 --parallel 2` | Two slots of 80K tokens each ([why two](#slots-why-two-and-who-uses-which)). The total context is split evenly between the slots |
-| `-ctk q4_0 -ctv q4_0` | The KV cache (the model's working memory for a conversation) at 4 bits. This model only keeps a KV cache in 10 of its 41 layers (the rest are a recurrent kind), so at 4 bits a token costs about 6 KB, and 160K tokens fit in about 1 GB. I haven't noticed a quality cost |
-| `--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0` | The model's recommended sampling. Hermes doesn't send its own, so these apply |
+| `-ctk q4_0 -ctv q4_0` | The KV cache (the model's working memory for a conversation) at 4 bits. This model only keeps a KV cache in 10 of its 41 layers (the rest are a recurrent kind), so at 4 bits a token costs about 7.7 KB including the drafter's share, and 160K tokens fit in about 1.24 GB. I haven't noticed a quality cost |
+| `-ub 1024` | How many prompt tokens go through the GPU at once (default 512). Reads prompts about 13% faster for about 375 MB more memory. Bigger is no faster: [the measurements](#prompt-batch-size--ub) |
+| `--temp 1.0 --top-p 0.95 --top-k 20` | The model's recommended sampling for thinking mode. My Hermes profiles don't set their own, so these apply |
+| `--min-p 0.01 --presence-penalty 1.5` | [Unsloth's advice](https://unsloth.ai/docs/models/qwen4) for the smallest quants, this one included, which they found sometimes loop. I couldn't prove it helps: [the test](#looping-and-sampling) |
 | `--mmproj mmproj-Q8_0.gguf` | The vision part, so the agents can look at photos. The 8-bit version (from `ggml-org`) instead of the 16-bit one saves about 300 MB, which this setup needs |
 | `--cache-ram 0` | Turns off llama-server's own prompt cache in system RAM. Memory is too tight for it, and the [prompt cache plugin](#the-prompt-cache-why-it-matters-most) does the job from the SSD instead |
 | `--slot-save-path` | Where slots can be saved to and loaded from. The prompt cache plugin needs this |
@@ -165,10 +226,11 @@ llama-server --port ${PORT} -lv 1 --alias qwen4-q2
 | | |
 | --- | --- |
 | Model weights on the GPU (the first GGUF file) | ~12 GB |
-| KV cache, 2 x 80K at 4 bits, plus the drafter's | about 1 GB |
+| KV cache, 2 x 80K at 4 bits, plus the drafter's | about 1.24 GB |
 | Vision projector (8-bit) | ~0.6 GB |
-| Compute buffers | the rest |
-| Free for the page cache (the embedding table) | ~500 MB after loading |
+| Compute buffers (main model, drafter, vision) | about 1.1 GB on the GPU |
+| Recurrent-state snapshots | none at first, up to roughly 450 MB with both slots full ([why](#context-size-and-why-memory-still-grows)) |
+| Available for the page cache (the embedding table) | ~730 MB after loading, under 100 MB at worst with both slots full |
 
 That last line is the one to watch. Bigger context, the 16-bit vision projector or an f16 drafter
 cache each ate it and sent the disk reads through the roof.
@@ -269,7 +331,8 @@ ExecStart=/home/you/llama.cpp/build/bin/llama-server --host 0.0.0.0 --port 8080 
   -m /home/you/models/qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf \
   -ngl 99 -fa on --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
   -c 163840 --parallel 2 -ctk q4_0 -ctv q4_0 \
-  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
+  -ub 1024 \
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.01 --presence-penalty 1.5 \
   --mmproj /home/you/models/qwen4/mmproj-Q8_0.gguf \
   --cache-ram 0 --slot-save-path /home/you/llama-slots \
   --spec-type draft-mtp -ctkd q4_0 -ctvd q4_0 \
@@ -324,7 +387,9 @@ before answering adds seconds of silence that a voice conversation can't afford.
 A slot is one conversation's place in llama-server, with its own KV cache. A slot that's asked to
 serve a different conversation has to throw its cache away and read the new prompt from the start.
 A Hermes prompt is big: the system prompt, the tools and skills come to 12-20K tokens before anyone
-says anything, and at ~550 tokens a second that's **20-40 seconds** to read.
+says anything, and at the ~550 tokens a second I measured before
+[tuning the batch size](#prompt-batch-size--ub) that's **20-40 seconds** to read. It's a little quicker
+now, but still a long wait.
 
 So the two slots are split by who's talking:
 
@@ -439,9 +504,114 @@ doesn't stop it. To turn it on, set `echo_cancelling: true` in the speaker's `co
 speaker tells the plugin when it connects. Speakers without echo cancellation would hear their own
 voice and interrupt themselves, so they leave it off and stop with a button instead.
 
+## Tuning log: squeezing out the last drop
+
+What I measured, what I kept and what I didn't, from a day of tuning on 27 December 2026. Everything
+here ran the real llama-server command on a spare port with both slots, vision and drafting on.
+`llama-bench` can't reproduce that mix, and the mix is what runs out of memory.
+
+| Tried | Result | Kept? |
+| --- | --- | --- |
+| Removing kdump | +512 MB of RAM, but only together with `kho=off` | Yes |
+| Removing kdump *without* `kho=off` | About 1.5 GB locked away; the model wouldn't load | No |
+| `-ub 768` | 6% faster prompts, less than 1024 gives | No |
+| **`-ub 1024`** | **13% faster prompts, ~375 MB more** | **Yes** |
+| `-ub 1536` | No faster than 1024; 12 MB of RAM left | No |
+| `-ub 2048` | Not run: by the trend it needs ~750 MB more than 1024, which isn't there | No |
+| `--spec-draft-n-ubatch 512` | 2.5% faster prompts for ~190 MB | No |
+| 98K context per slot | Loaded and passed a short benchmark, then crashed as the slots filled | No |
+| `--min-p 0.01 --presence-penalty 1.5` | No loops with or without it; ~3% slower | Yes, on Unsloth's advice |
+| Vision on the CPU | Not run: it uses the same RAM | No |
+
+### Prompt batch size (`-ub`)
+
+`-ub` is the physical batch: how many prompt tokens the GPU works on in one go. It matters here because
+an agent's prompt is long and its answers are short. Each test read 8K-token prompts with nothing
+cached and wrote 256 tokens; "two slots" is one such prompt on each slot at once.
+
+| `-ub` | One slot | Two slots (each) | Both finished in | Lowest available RAM |
+| --- | --- | --- | --- | --- |
+| 512 (default) | 651 tokens/s | 417 / 478 | 32.5 s | 512 MB |
+| 768 | 689 | 426 / 326 | 31.1 s | 294 MB |
+| **1024** | **739** | **466 / 530** | **29.4 s** | 151 MB |
+| 1024, drafter's batch 512 | 758 | 481 / 540 | 28.8 s | 25 MB |
+| 1536 | 718 | 470 / 533 | 29.7 s | 12 MB |
+
+The 512 row is the average of two runs, which agreed within about 1%. The others are single runs, so
+don't read much into gaps of a few percent. Generation speed didn't change in any consistent way.
+
+`-ub` is the only batch setting I changed: `-b`, the logical batch, stays at its default of 2048.
+
+### Context size, and why memory still grows
+
+The KV cache is allocated in full when the server starts, so I expected memory use to be flat after
+that. It isn't. Most of this model's layers are recurrent, and a recurrent state can't be rewound to an
+earlier token the way a KV cache can. So llama.cpp keeps snapshots ("context checkpoints") as a
+conversation grows: up to 32 per slot, at least 8,192 tokens apart by default. They come out of
+ordinary RAM. From the server's memory use I estimate roughly 22 MB each, or about 450 MB with both
+slots nearly full. GPU memory also rose by 200-300 MB while the slots filled.
+
+**A setup that loads and benchmarks fine can therefore still crash mid-conversation.** The test that
+counts is filling both slots at the same time:
+
+| Per slot | Test | Result |
+| --- | --- | --- |
+| 98K (`-c 196608`) | 90K tokens into both slots | Killed by the kernel, with ~3.4 GB of swap still free |
+| **82K (`-c 163840`)** | 75K tokens into both slots, then an image | Survived |
+
+At 82K the lowest available RAM was 43 MB there, and 15 MB later in the day. That's very tight, and I
+accept it to keep both the speed and the context. If llama-server gets killed on your board
+(`journalctl -k | grep -i "out of memory"`), go back to `-ub 512` first.
+
+Prompts also read more slowly as they grow: with 75K tokens going into both slots at once, each
+averaged about 340 tokens/s.
+
+Changing `-c` has a second cost: the prompt cache plugin ties its saved files to the context size, so
+every agent's saved start has to be read and saved again. Changing `-ub` or the sampling doesn't.
+
+### Vision: why not move it to the CPU?
+
+The projector's weights and work buffer take about 860 MB, so moving them off the GPU
+(`--no-mmproj-offload`) looks like free memory. It isn't: CPU and GPU share the same 16 GB. The one
+difference is that CPU memory can be swapped out while no image is being read. But then an image has to
+pull all of it back in at the worst moment, and would be processed on the CPU. I look at images often,
+so I didn't pursue it.
+
+If you **never** use images, leave out `--mmproj` altogether. That really does free the 860 MB: on
+paper about 110K more tokens of context in total. I haven't tested that, so fill both slots first.
+
+### Looping and sampling
+
+Very small quants can get stuck repeating themselves, often while thinking.
+[Unsloth's Qwen4 guide](https://unsloth.ai/docs/models/qwen4) says so about this exact quant and
+recommends `min_p=0.01` with `presence_penalty=1.5`. I compared that with the settings I had
+(`min_p=0.0`, no penalty) on puzzles, code, a contradictory problem and open-ended planning, with
+thinking on and a limit of 4,000-6,000 tokens:
+
+| 14 runs each | Before | Unsloth's advice |
+| --- | --- | --- |
+| Loops | 0 | 0 |
+| Finished within the limit | 13 | 12 |
+| Average generation speed | 46.1 tokens/s | 44.7 tokens/s |
+
+Every puzzle answer was right with both; I didn't grade the meal plans. So I couldn't make it loop
+either way, and **this doesn't show that the change fixes looping**. The
+three unfinished runs were all the same meal-planning question, which ran into the token limit while
+still trying new combinations. I use the recommended settings because they're cheap. The model card
+warns that a high presence penalty can occasionally mix languages and slightly lower quality, so if
+tool calls or writing get worse, it's the first thing to remove. `--reasoning-budget N` is another
+option for runaway thinking, since it caps it outright. I haven't tested it.
+
+### Heat is the next limit
+
+Reading a long prompt takes the chip from about 55 °C to 85 °C within one 16-second test, and the
+longest runs reached 91 °C. The governor throttles at 85 °C, so better cooling (paste, heatsink
+contact, airflow) may now do more for prompt speed than any setting. I haven't measured how much.
+
 ## Numbers
 
-Measured on this setup (generation speed in tokens a second, from a short prompt):
+Measured on this setup (generation speed in tokens a second, from a short prompt, before the
+[sampling and batch changes](#tuning-log-squeezing-out-the-last-drop)):
 
 | | Chat (temp 1.0) | A list | Code |
 | --- | --- | --- | --- |
@@ -450,17 +620,22 @@ Measured on this setup (generation speed in tokens a second, from a short prompt
 
 | | |
 | --- | --- |
-| Reading a prompt | ~550 tokens/s (13.9K tokens in 25 s) |
+| Reading a prompt (8K tokens, `-ub 1024`) | ~740 tokens/s on one slot; ~470-530 each with both slots busy |
+| Reading a prompt before that (`-ub 512`) | 651 tokens/s for 8K tokens; an earlier test read 13.9K in 25 s (~550 tokens/s) |
+| Reading 75K tokens into both slots at once | ~340 tokens/s each |
 | Loading a saved start from the SSD | 1.0-1.3 s for 11-21K tokens |
 | Saving a start | 2-2.5 s, 450-525 MB |
-| Loading the model (llama-swap start) | ~20 s |
+| Loading the model | ~20 s when I first measured it; ~35 s in the latest tests |
 | Speech-to-text (Parakeet, on the Jetson's CPU) | ~0.1 s for a spoken command |
 
 ## Things I tried that didn't pay off
 
 - **A bigger context.** 96K per slot fit, but left too little memory for the embedding table's page
-  cache: disk reads went from a few MB/s to hundreds and generation slowed to a crawl. 80K is the
-  balance.
+  cache: disk reads went from a few MB/s to hundreds and generation slowed to a crawl. I tried again
+  with the 512 MB from the kernel, and it crashed once both slots filled up
+  ([details](#context-size-and-why-memory-still-grows)). 80K is the balance.
+- **An even bigger prompt batch.** Past `-ub 1024` it costs memory and gains nothing
+  ([details](#prompt-batch-size--ub)).
 - **A unified KV cache** (`--kv-unified`), letting either slot use whatever the other doesn't. It
   worked, but cost about 400 MB more memory than the split version whatever the per-slot cap, and
   tripled the disk reads. Not worth it at this size.
@@ -475,6 +650,8 @@ Measured on this setup (generation speed in tokens a second, from a short prompt
 | --- | --- |
 | Everything suddenly crawls, and `vmstat 2` shows `bi` (disk reads) in the hundreds of MB/s | Memory too tight for the embedding table's page cache. Drop the context, use the 8-bit vision projector, or check for something else using RAM |
 | llama-server fails to start with a Vulkan allocation error | A buffer didn't fit; usually the drafter's (`-ctkd`/`-ctvd q4_0`, `--spec-draft-n-ubatch 128`) or too much context |
+| llama-server is killed in the middle of a long conversation | Out of memory as the slots filled: `journalctl -k \| grep -i "out of memory"`. Go back to `-ub 512`, or lower `-c` |
+| The model stopped loading after removing kdump, though `free` shows plenty of memory | KHO has taken it: look for a large `CmaFree` in `/proc/meminfo`, and add `kho=off` ([why](#getting-512-mb-back-from-the-kernel)) |
 | The GPU only has ~7 GB | The kernel parameters above aren't applied: `cat /proc/cmdline` |
 | Slow, and the GPU shows 24 CUs | The CU layout isn't being restored at boot: check `bc250-cu-live-manager.service` |
 | The first message after a quiet spell takes 20-40 s | The start isn't saved or was changed (a skill or tool edit): `hermes llama-cache status` |
