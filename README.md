@@ -15,7 +15,7 @@ so you can adapt it to your own hardware. The odd-looking settings are all expla
 - [The model and llama.cpp](#the-model-and-llamacpp)
 - [Serving it: llama-swap, or llama-server on its own](#serving-it-llama-swap-or-llama-server-on-its-own)
 - [Hermes on a second machine](#hermes-on-a-second-machine)
-- [Slots: why two, and who uses which](#slots-why-two-and-who-uses-which)
+- [Slots: why three, and who uses which](#slots-why-three-and-who-uses-which)
 - [The prompt cache: why it matters most](#the-prompt-cache-why-it-matters-most)
 - [The plugins](#the-plugins)
 - [Tuning log: squeezing out the last drop](#tuning-log-squeezing-out-the-last-drop)
@@ -39,7 +39,7 @@ so you can adapt it to your own hardware. The odd-looking settings are all expla
         ┌───────────────────────────────────────────────────────┐
         │  AMD BC-250  (16 GB shared memory, Vulkan)             │
         │  llama-swap :8080  →  llama-server "qwen4-q2"          │
-        │  Qwen4-35B-A3B, 2-bit, MTP drafting, 2 slots x 80K     │
+        │  Qwen4-35B-A3B, 2-bit, MTP drafting, 3 slots, 128K     │
         └───────────────────────────────────────────────────────┘
 ```
 
@@ -167,7 +167,9 @@ cmake -B build -DGGML_VULKAN=ON -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 12
 ```
 
-I'm on build `b13185`. Multi-token prediction (below) needs a recent one.
+I'm on build `b13731` (27 December 2026). Multi-token prediction and the shared context pool (below) need
+a recent one. Updating changes the build number, so the prompt cache plugin forgets its saved files and
+each agent's first message is slow once.
 
 ### Getting the model
 
@@ -193,7 +195,8 @@ llama-server --port ${PORT} -lv 1 --alias qwen4-q2
   -m Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
   -ngl 99 -fa on
   --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU
-  -c 163840 --parallel 2 -ctk q4_0 -ctv q4_0
+  -c 131072 --parallel 3 --kv-unified --kv-unified-per-slot 112640
+  --ctx-checkpoints 32 -ctk q4_0 -ctv q4_0
   -ub 1024
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.01
   --mmproj mmproj-Q8_0.gguf
@@ -207,8 +210,10 @@ llama-server --port ${PORT} -lv 1 --alias qwen4-q2
 | `-ngl 99 -fa on` | Every layer on the GPU; flash attention, which uses less memory for long contexts |
 | `-ot per_layer_token_embd=CPU` | **The trick that makes it fit.** This model has a per-layer token embedding table of about 11.5 GB (the second GGUF file is mostly that). It's a lookup table, not maths: each token only needs its own rows. Kept on the CPU side, it's never copied into GPU memory |
 | `--load-mode mmap --lazy-mode on` | The table is read from the SSD as it's needed rather than loaded up front, and Linux keeps the rows in use in its page cache. In normal use this reads 5-10 MB/s from disk. It needs an SSD, and it needs free memory for the page cache: when memory runs short, reads jump to hundreds of MB/s and everything crawls (see [Troubleshooting](#troubleshooting)) |
-| `-c 163840 --parallel 2` | Two slots of 80K tokens each ([why two](#slots-why-two-and-who-uses-which)). The total context is split evenly between the slots |
-| `-ctk q4_0 -ctv q4_0` | The KV cache (the model's working memory for a conversation) at 4 bits. This model only keeps a KV cache in 10 of its 41 layers (the rest are a recurrent kind), so at 4 bits a token costs about 7.7 KB including the drafter's share, and 160K tokens fit in about 1.24 GB. I haven't noticed a quality cost |
+| `-c 131072 --parallel 3 --kv-unified` | Three slots sharing one pool of 128K tokens, each taking only what it needs ([why three](#slots-why-three-and-who-uses-which)). Without `--kv-unified` the context is split evenly, and what one slot doesn't use is wasted |
+| `--kv-unified-per-slot 112640` | The most any one slot can take: 110K. The 18K left over is room for the speakers' 15K start beside the longest possible chat. It's also the context size Hermes sees |
+| `--ctx-checkpoints 32` | Snapshots kept per slot, for going back to an earlier point in a conversation. 32 is the default. They're about 68 MB each, so lower this if memory runs out ([more](#context-size-and-why-memory-still-grows)) |
+| `-ctk q4_0 -ctv q4_0` | The KV cache (the model's working memory for a conversation) at 4 bits. This model only keeps a KV cache in 10 of its 41 layers (the rest are a recurrent kind), so at 4 bits a token costs about 7.7 KB including the drafter's share, and 128K tokens fit in about 1 GB. I haven't noticed a quality cost |
 | `-ub 1024` | How many prompt tokens go through the GPU at once (default 512). Reads prompts about 13% faster for about 375 MB more memory. Bigger is no faster: [the measurements](#prompt-batch-size--ub) |
 | `--temp 1.0 --top-p 0.95 --top-k 20` | The model's recommended sampling for thinking mode. My Hermes profiles don't set their own, so these apply |
 | `--min-p 0.01` | Drops very unlikely tokens. Half of [Unsloth's advice](https://unsloth.ai/docs/models/qwen4) for the smallest quants, which they found sometimes loop. I dropped the other half, a presence penalty: [why](#looping-and-sampling) |
@@ -226,11 +231,11 @@ llama-server --port ${PORT} -lv 1 --alias qwen4-q2
 | | |
 | --- | --- |
 | Model weights on the GPU (the first GGUF file) | ~12 GB |
-| KV cache, 2 x 80K at 4 bits, plus the drafter's | about 1.24 GB |
+| KV cache, 128K shared at 4 bits, plus the drafter's | about 1 GB |
 | Vision projector (8-bit) | ~0.6 GB |
 | Compute buffers (main model, drafter, vision) | about 1.1 GB on the GPU |
-| Recurrent-state snapshots | none at first, up to roughly 450 MB with both slots full ([why](#context-size-and-why-memory-still-grows)) |
-| Available for the page cache (the embedding table) | ~730 MB after loading, under 100 MB at worst with both slots full |
+| Recurrent-state snapshots | none at first, then about 68 MB each, up to 32 per slot; many end up in swap ([why](#context-size-and-why-memory-still-grows)) |
+| Available for the page cache (the embedding table) | ~1.1 GB after loading, about 50 MB once a few conversations have run |
 
 That last line is the one to watch. Bigger context, the 16-bit vision projector or an f16 drafter
 cache each ate it and sent the disk reads through the roof.
@@ -330,7 +335,8 @@ WorkingDirectory=/home/you
 ExecStart=/home/you/llama.cpp/build/bin/llama-server --host 0.0.0.0 --port 8080 -lv 1 --alias qwen4-q2 \
   -m /home/you/models/qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf \
   -ngl 99 -fa on --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
-  -c 163840 --parallel 2 -ctk q4_0 -ctv q4_0 \
+  -c 131072 --parallel 3 --kv-unified --kv-unified-per-slot 112640 \
+  --ctx-checkpoints 32 -ctk q4_0 -ctv q4_0 \
   -ub 1024 \
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.01 \
   --mmproj /home/you/models/qwen4/mmproj-Q8_0.gguf \
@@ -367,7 +373,7 @@ custom_providers:
     base_url: http://bc250.lan:8080/upstream/qwen4-q2/v1
     model: qwen4-q2
     api_mode: chat_completions
-    extra_body: {id_slot: 0, cache_prompt: true}
+    extra_body: {id_slot: 1, cache_prompt: true}   # 1 for the chats, 2 for the speakers
 ```
 
 With llama-server on its own (option B), the `base_url` is `http://bc250.lan:8080/v1`; everything
@@ -382,7 +388,7 @@ I run three profiles: `default` (me, on Telegram and the desktop app), one for m
 `voice` for the speakers. The voice profile has `agent: reasoning_effort: none`: thinking out loud
 before answering adds seconds of silence that a voice conversation can't afford.
 
-## Slots: why two, and who uses which
+## Slots: why three, and who uses which
 
 A slot is one conversation's place in llama-server, with its own KV cache. A slot that's asked to
 serve a different conversation has to throw its cache away and read the new prompt from the start.
@@ -391,12 +397,13 @@ says anything, and at the ~550 tokens a second I measured before
 [tuning the batch size](#prompt-batch-size--ub) that's **20-40 seconds** to read. It's a little quicker
 now, but still a long wait.
 
-So the two slots are split by who's talking:
+So the slots are split by who's talking:
 
-| Slot | Who talks on it |
+| Slot | Who uses it |
 | --- | --- |
-| 0 | The chats: Telegram and the desktop app, for both people |
-| 1 | The speakers |
+| 0 | Background jobs, for everyone |
+| 1 | The chats: Telegram and the desktop app, for both people |
+| 2 | The speakers |
 
 The speakers get a slot to themselves so they're always ready: nobody waits 30 s after saying the
 wake word.
@@ -404,37 +411,43 @@ wake word.
 ### Where background jobs go
 
 Hermes also runs small jobs alongside a conversation: titling a chat, compressing a long one, the
-memory plugin learning from what was said, the gym tracker's filing helper. Each of those is sent to
-the *other* slot from the conversation it's working for:
+memory plugin learning from what was said, the gym tracker's filing helper. They all go to **slot 0**,
+whichever conversation they're working for, so they never land on a conversation and knock it out.
 
-- the chats' background jobs run on slot 1;
-- the speakers' background jobs run on slot 0.
-
-Otherwise a job would land on its own conversation's slot and knock it out while the conversation was
-still going. The cost is that the other slot gets bumped now and then; the prompt cache plugin puts
-that slot's own start back about 20 seconds after it goes quiet.
-
-This is set per task under `auxiliary:` in each profile:
+This is set per task under `auxiliary:` in each profile, the same in all of them:
 
 ```yaml
-# in the chat profiles (their conversations use slot 0)
 auxiliary:
   title_generation:
-    extra_body: {id_slot: 1}
+    extra_body: {id_slot: 0}
   compression:
-    extra_body: {id_slot: 1}
+    extra_body: {id_slot: 0}
   # ... and so on for each task
-
-# in the voice profile (its conversations use slot 1), the same tasks get id_slot: 0
 ```
 
-Two slots of 80K each, rather than three or four smaller ones, because a slot is only worth having if
-its prompt stays put, and 80K leaves plenty of room above a 20K start for a long chat.
+I used to have two slots of 80K and send each job to the *other* conversation's slot. A gym log from a
+speaker then wiped the chat on the desktop, and its next message took 20-48 s to read it all again.
+
+### One pool, and why the order matters
+
+The three slots share 128K tokens (`--kv-unified`). A speaker's conversation needs about 15K and a
+background job a few K, so a chat can grow to about 110K, where two fixed halves of 160K stopped it at 80K.
+
+When the pool is full, llama-server empties an idle slot, **lowest number first**. So the numbers are in
+order of what I mind losing least: background jobs, then chats, and the speakers last. In my test the
+pool overflowed with 40K in slot 0, 115K in slot 1 and 16K in slot 2, and only slot 0 was emptied.
+
+If the speakers' slot is ever emptied, the prompt cache plugin sees that when a speaker wakes and loads
+its start back then, in about a second. It doesn't do it sooner, because whoever filled the pool still
+needs the room.
+
+What the pool can't do is hold two very long conversations at once. The chats share a slot anyway, so
+for me that was already the case.
 
 ## The prompt cache: why it matters most
 
-Two slots still aren't enough on their own: two people chatting share slot 0, background jobs pass
-through slot 1, and every switch would mean another 20-40 s read. The
+Slots aren't enough on their own: two people chatting share slot 1, and every switch between them
+would mean another 20-40 s read. The
 [llama-cache plugin](https://github.com/JesseCake/hermes_llama_cache) fixes that:
 
 - **It makes the prompt start byte-identical every time.** Hermes puts changing details (the date,
@@ -447,6 +460,8 @@ through slot 1, and every switch would mean another 20-40 s read. The
   for this on every hang-up.
 - **It saves a long conversation before another agent takes its slot**, and loads it back when it
   carries on.
+- **It copes with the shared pool.** It notices when llama-server has emptied a slot, and if there's no
+  room to load a start back it empties the background slot first, then an idle chat, never the speakers.
 - It recognises when llama-server's setup changes (context size, model, drafting) and forgets the
   saved files that no longer fit, and it leaves llama-swap alone when another model is loaded.
 
@@ -507,7 +522,8 @@ voice and interrupt themselves, so they leave it off and stop with a button inst
 ## Tuning log: squeezing out the last drop
 
 What I measured, what I kept and what I didn't, from a day of tuning on 27 December 2026. Everything
-here ran the real llama-server command on a spare port with both slots, vision and drafting on.
+here ran the real llama-server command on a spare port with every slot, vision and drafting on. That day
+the setup was two fixed slots of 80K; the [shared pool](#three-slots-in-a-shared-pool) came at the end of it.
 `llama-bench` can't reproduce that mix, and the mix is what runs out of memory.
 
 | Tried | Result | Kept? |
@@ -520,6 +536,9 @@ here ran the real llama-server command on a spare port with both slots, vision a
 | `-ub 2048` | Not run: by the trend it needs ~750 MB more than 1024, which isn't there | No |
 | `--spec-draft-n-ubatch 512` | 2.5% faster prompts for ~190 MB | No |
 | 98K context per slot | Loaded and passed a short benchmark, then crashed as the slots filled | No |
+| llama.cpp `b13185` → `b13731` | Same speed within a few percent; brings a cheaper shared pool | Yes |
+| Three slots sharing 160K | Works, but down to 11 MB of RAM with the pool full | No |
+| **Three slots sharing 128K** | **A chat can reach ~110K instead of 80K** | **Yes** |
 | `--min-p 0.01 --presence-penalty 1.5` | No loops with or without them; the penalty made spoken replies wordier | `min-p` only |
 | Vision on the CPU | Not run: it uses the same RAM | No |
 
@@ -548,8 +567,9 @@ The KV cache is allocated in full when the server starts, so I expected memory u
 that. It isn't. Most of this model's layers are recurrent, and a recurrent state can't be rewound to an
 earlier token the way a KV cache can. So llama.cpp keeps snapshots ("context checkpoints") as a
 conversation grows: up to 32 per slot, at least 8,192 tokens apart by default. They come out of
-ordinary RAM. From the server's memory use I estimate roughly 22 MB each, or about 450 MB with both
-slots nearly full. GPU memory also rose by 200-300 MB while the slots filled.
+ordinary RAM, and Linux moves many of them to swap. They're about **68 MB each**, measured from a saved
+slot (21 of them made 1.4 GB); I'd first guessed 22 MB. A conversation of many short turns collects them
+faster than one long prompt does, since recent turns aren't held to the 8,192 spacing. GPU memory also rose by 200-300 MB while the slots filled.
 
 **A setup that loads and benchmarks fine can therefore still crash mid-conversation.** The test that
 counts is filling both slots at the same time:
@@ -565,6 +585,26 @@ accept it to keep both the speed and the context. If llama-server gets killed on
 
 Prompts also read more slowly as they grow: with 75K tokens going into both slots at once, each
 averaged about 340 tokens/s.
+
+### Three slots in a shared pool
+
+Same model and settings, three slots with `--kv-unified`, on build `b13731`:
+
+| | 160K pool |
+| --- | --- |
+| Available RAM after loading | 1.2 GB (634 MB with two fixed 80K slots on the same build) |
+| Reading 8.5K tokens | 711 tokens/s |
+| Reading one long chat | 115K tokens; still averaging 624 tokens/s at 82K |
+| Loading the speakers' start back | 0.5 s for 15.9K tokens, with room in the pool |
+| An image, with the pool nearly full | Read correctly, 4.4 s |
+| Lowest available RAM | 11 MB |
+
+11 MB is too close, so I run 128K, which should free about 250 MB. **I haven't filled the 128K pool, or
+run a chat long enough to collect all 32 checkpoints**, so if it runs out of memory on your board, lower
+`--ctx-checkpoints` or `-c` first.
+
+I'd tried a shared pool before, on an older build, and dropped it: it cost about 400 MB more than fixed
+slots. On this build that cost didn't show up when loading.
 
 Changing `-c` has a second cost: the prompt cache plugin ties its saved files to the context size, so
 every agent's saved start has to be read and saved again. Changing `-ub` or the sampling doesn't.
@@ -630,7 +670,7 @@ Measured on this setup (generation speed in tokens a second, from a short prompt
 | Reading a prompt (8K tokens, `-ub 1024`) | ~740 tokens/s on one slot; ~470-530 each with both slots busy |
 | Reading a prompt before that (`-ub 512`) | 651 tokens/s for 8K tokens; an earlier test read 13.9K in 25 s (~550 tokens/s) |
 | Reading 75K tokens into both slots at once | ~340 tokens/s each |
-| Loading a saved start from the SSD | 1.0-1.3 s for 11-21K tokens |
+| Loading a saved start from the SSD | 0.5-1.3 s for 11-21K tokens |
 | Saving a start | 2-2.5 s, 450-525 MB |
 | Loading the model | ~20 s when I first measured it; ~35 s in the latest tests |
 | Speech-to-text (Parakeet, on the Jetson's CPU) | ~0.1 s for a spoken command |
@@ -640,12 +680,12 @@ Measured on this setup (generation speed in tokens a second, from a short prompt
 - **A bigger context.** 96K per slot fit, but left too little memory for the embedding table's page
   cache: disk reads went from a few MB/s to hundreds and generation slowed to a crawl. I tried again
   with the 512 MB from the kernel, and it crashed once both slots filled up
-  ([details](#context-size-and-why-memory-still-grows)). 80K is the balance.
+  ([details](#context-size-and-why-memory-still-grows)). Sharing one pool gave a longer chat instead.
 - **An even bigger prompt batch.** Past `-ub 1024` it costs memory and gains nothing
   ([details](#prompt-batch-size--ub)).
-- **A unified KV cache** (`--kv-unified`), letting either slot use whatever the other doesn't. It
-  worked, but cost about 400 MB more memory than the split version whatever the per-slot cap, and
-  tripled the disk reads. Not worth it at this size.
+- **Splitting a bigger quant over two boards** with llama.cpp's RPC: `UD-Q3_K_XL`, part of it on the
+  Jetson, over gigabit Ethernet. It ran, but read prompts at 418 tokens/s and wrote at 29, against about 740
+  and 65 for the 2-bit one on the BC-250 alone.
 - **Greedy MTP drafting with 3 guesses.** Faster for code, slower for chat at temperature 1.0. Two
   probabilistic guesses is better all round.
 - **Smaller KV formats** ("TurboQuant" and friends) need forks of llama.cpp; mainline's `q4_0` was
@@ -657,7 +697,7 @@ Measured on this setup (generation speed in tokens a second, from a short prompt
 | --- | --- |
 | Everything suddenly crawls, and `vmstat 2` shows `bi` (disk reads) in the hundreds of MB/s | Memory too tight for the embedding table's page cache. Drop the context, use the 8-bit vision projector, or check for something else using RAM |
 | llama-server fails to start with a Vulkan allocation error | A buffer didn't fit; usually the drafter's (`-ctkd`/`-ctvd q4_0`, `--spec-draft-n-ubatch 128`) or too much context |
-| llama-server is killed in the middle of a long conversation | Out of memory as the slots filled: `journalctl -k \| grep -i "out of memory"`. Go back to `-ub 512`, or lower `-c` |
+| llama-server is killed in the middle of a long conversation | Out of memory as the slots filled: `journalctl -k \| grep -i "out of memory"`. Lower `--ctx-checkpoints` or `-c`, or go back to `-ub 512` |
 | The model stopped loading after removing kdump, though `free` shows plenty of memory | KHO has taken it: look for a large `CmaFree` in `/proc/meminfo`, and add `kho=off` ([why](#getting-512-mb-back-from-the-kernel)) |
 | The GPU only has ~7 GB | The kernel parameters above aren't applied: `cat /proc/cmdline` |
 | Slow, and the GPU shows 24 CUs | The CU layout isn't being restored at boot: check `bc250-cu-live-manager.service` |

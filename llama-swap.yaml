@@ -14,7 +14,7 @@ models:
       /home/you/llama.cpp/build/bin/llama-server --port ${PORT} -lv 1 --alias qwen4-q2
       -m /home/you/models/qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
       -ngl 99 -fa on --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU
-      -c 163840 --parallel 2 -ctk q4_0 -ctv q4_0
+      -c 131072 --parallel 3 --kv-unified --kv-unified-per-slot 112640 --ctx-checkpoints 32 -ctk q4_0 -ctv q4_0
       -ub 1024
       --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.01
       --mmproj /home/you/models/qwen4/mmproj-Q8_0.gguf
