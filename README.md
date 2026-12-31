@@ -12,6 +12,7 @@ so you can adapt it to your own hardware. The odd-looking settings are all expla
 
 - [The setup at a glance](#the-setup-at-a-glance)
 - [The BC-250](#the-bc-250)
+- [Rare wrong results: finding a GPU voltage fault](#rare-wrong-results-finding-a-gpu-voltage-fault)
 - [The model and llama.cpp](#the-model-and-llamacpp)
 - [Serving it: llama-swap, or llama-server on its own](#serving-it-llama-swap-or-llama-server-on-its-own)
 - [Hermes on a second machine](#hermes-on-a-second-machine)
@@ -73,7 +74,7 @@ community:
 | --- | --- |
 | [bc250_memcfg](https://github.com/fanoush/bc250_memcfg) | Sets the firmware's fixed VRAM carve-out to the minimum, 512 MB (`UMA_SIZE 512`). The GPU doesn't need it: it maps ordinary system memory instead (below), so every other megabyte stays usable by both |
 | [bc250-cu-live-manager](https://github.com/WinnieLV/bc250-cu-live-manager) | Turns on all 40 of the GPU's compute units (24 are enabled from the factory) and reapplies that at boot. See also [bc250-40cu-unlock](https://github.com/duggasco/bc250-40cu-unlock), which explains the registers and measured about 1.6x faster prompt processing |
-| [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) | Adjusts the GPU clock with load (the stock firmware doesn't). I cap it at 2000 MHz (960 mV). It throttles at 85 °C, and long prompts do reach that: see [heat](#heat-is-the-next-limit) |
+| [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) | Adjusts the GPU clock with load (the stock firmware doesn't). I cap it at 2000 MHz, and raised the voltage there from the default 960 mV to 1000 mV after finding [rare wrong results](#rare-wrong-results-finding-a-gpu-voltage-fault). It throttles at 85 °C, and long prompts do reach that: see [heat](#heat-is-the-next-limit) |
 
 ### Kernel parameters: letting the GPU use (almost) all the memory
 
@@ -145,6 +146,141 @@ kernel's OOM report. With `kho=off` the pool is gone and the model loads.
 
 There's nothing big left to reclaim. No background service of any size is running, and raising
 `gttsize` doesn't create memory: the GPU peaks at about 14,240 MB, so RAM runs out before that limit.
+
+## Rare wrong results: finding a GPU voltage fault
+
+**The short version:** with all 40 compute units on, the governor's default 960 mV at 2000 MHz was very
+likely too little for my board. Nothing crashed and nothing was logged. The GPU just gave a wrong
+answer now and then. Raising the top two voltage points stopped it in every test since. If you've
+unlocked the extra units, test yours too.
+
+### What it looked like
+
+I found it while generating video with
+[panorama_dream](https://github.com/JesseCake/panorama_dream), not with the language model:
+
+- Two frames in a 384-frame render came out broken. Running one of them again, from the same inputs,
+  worked every time.
+- Repeating identical frames and comparing them bit for bit turned up smaller errors, too small to
+  notice by eye.
+- The kernel log showed no GPU faults or resets.
+
+A language model uses the same GPU, so it could be affected too: at worst an odd word that sends the
+answer somewhere strange. I haven't caught llama.cpp doing it at 960 mV, but one answer did change
+when I tried 950 mV. Don't blame every odd answer on this, though. If the same prompt goes wrong every
+time, look at the model or its settings.
+
+### How I tracked it down
+
+The method was to do the same work repeatedly, compare every bit, stop at the first difference, and
+change one thing at a time.
+
+| Suspect | Test | Result |
+| --- | --- | --- |
+| My [torchvulkan fork](https://github.com/JesseCake/torchvulkan) | Same frames on stock torchvulkan | Stock failed too, at frame 9. **Not the cause** |
+| CPU and GPU work overlapping | Wait for each batch to finish | Still failed, at frame 3. **Not the cause** |
+| Automatic kernel tuning | Check whether its choices changed during a run | They didn't. **Not the cause** |
+| One particular operation | Run 11 operations separately | Attention failed twice and convolution once, so not tied to one |
+| Clock and voltage | Hold a steady 1700 MHz at 920 mV | **No faults** in about 19 minutes |
+| Voltage at the top | Raise it, with the governor running normally | **No faults** in 10 minutes |
+
+Before and after, on the two tests:
+
+| Test | Default voltage | Raised voltage |
+| --- | --- | --- |
+| 10 minutes of mixed operations (about 110,000 runs) | 3 faults | 0 |
+| Repeating the same video frames | Failed at frames 193, 3 and 9 in three separate runs | 220 frames identical, then stopped by hand |
+
+### What caused it
+
+Very likely too little voltage for the speed. The GPU was running 40 units where the factory enables
+24, and the voltage sags a little under load.
+
+This is strong evidence, not proof. Faults this rare can hide from a short test, and I didn't test the
+compute units one at a time, so one weak unit that only fails at low voltage is still possible. If you
+suspect that, [bc250-40cu-unlock](https://github.com/duggasco/bc250-40cu-unlock) has a health test that
+checks each pair.
+
+The governor may also play a part. It sets the voltage before the clock in both directions, so when it
+slows down, the voltage drops slightly before the speed does. While throttling it moves in small steps,
+so I think this matters less than the voltage itself.
+
+### What I changed in the governor
+
+Only the top two points in `/etc/cyan-skillfish-governor-smu/config.toml`. The governor draws a straight
+line between points, so this raises everything above 1700 MHz.
+
+| Clock | Default | Now |
+| --- | --- | --- |
+| 1700 MHz and below | 920 mV at 1700 | unchanged |
+| 1850 MHz | 930 mV | **970 mV** |
+| 2000 MHz | 960 mV | **1000 mV** |
+
+```toml
+[[safe-points]]
+frequency = 1850
+voltage = 970
+
+[[safe-points]]
+frequency = 2000
+voltage = 1000
+```
+
+Back up the file, edit the two existing points while the GPU is idle, then restart the governor:
+
+```bash
+sudo cp /etc/cyan-skillfish-governor-smu/config.toml{,.bak}
+sudo nano /etc/cyan-skillfish-governor-smu/config.toml
+sudo systemctl restart cyan-skillfish-governor-smu
+```
+
+To undo it, copy the `.bak` file back and restart the governor again.
+
+The [community documentation](https://elektricm.github.io/amd-bc250-docs/bios/overclocking/) also gives
+1000 mV as a safe starting point for 2000 MHz. The cost is heat, roughly 8% more power at the top speed.
+The governor still throttles at 85 °C, so a long job settles at whatever speed the cooling can hold. My
+frame test spent most of its time between 1700 and 1900 MHz, with a brief peak of 92 °C.
+
+### Watching it live
+
+Temperatures, power, GPU voltage, and GPU and CPU clocks, twice a second:
+
+```bash
+watch -n 0.5 'sensors k10temp-pci-00c3 amdgpu-pci-0100 | grep -E "Tctl|edge|PPT|vddgfx"; awk "{printf \"GPU clock: %d MHz\n\", \$1/1000000}" /sys/class/drm/card*/device/hwmon/hwmon*/freq1_input; grep MHz /proc/cpuinfo | awk "{printf \"%.0f \", \$4} END{print \"MHz\"}"'
+```
+
+| Reading | What it is |
+| --- | --- |
+| `Tctl` | CPU temperature |
+| `edge` | GPU temperature, which the governor throttles on |
+| `vddgfx` | GPU voltage |
+| `PPT` | Power draw |
+
+If `sensors` can't find those names, run it on its own to see what yours are called.
+
+**The voltage reads lower than you set it, and that's normal.** Some is lost on the way to the chip when
+it draws a lot of current. My 1000 mV reads about 960 to 990 mV under load, while 700 mV at idle reads
+699.
+
+### Testing your own board
+
+[`tools/gpu_repeat_test.py`](tools/gpu_repeat_test.py) is the mixed test above. It needs PyTorch and
+torchvulkan, and
+[my PyTorch guide](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration) covers installing them.
+Stop llama-server first, then run it with that environment's Python:
+
+```bash
+python tools/gpu_repeat_test.py 10    # minutes; stops at the first wrong result
+```
+
+- **It finds a fault:** add 10 to 25 mV to the top points and try again, or lower `max` under
+  `[frequency-range]` to 1700, which was clean on my board and runs cooler. The community documentation
+  gives 1129 mV as the limit never to exceed, but heat will probably stop you well before that.
+- **It's clean:** a good sign, not a guarantee. Mine took anywhere from seconds to several minutes to
+  fail, so run it for longer if you want to be surer.
+- **To test one fixed speed,** lower `max` rather than using the governor's `SetTestMode`. On the version I
+  run, `SetTestMode` turns off the heat throttle. Leaving it straight from 2000 MHz also probably caused
+  a hard freeze here.
 
 ## The model and llama.cpp
 
@@ -700,6 +836,7 @@ Measured on this setup (generation speed in tokens a second, from a short prompt
 | llama-server is killed in the middle of a long conversation | Out of memory as the slots filled: `journalctl -k \| grep -i "out of memory"`. Lower `--ctx-checkpoints` or `-c`, or go back to `-ub 512` |
 | The model stopped loading after removing kdump, though `free` shows plenty of memory | KHO has taken it: look for a large `CmaFree` in `/proc/meminfo`, and add `kho=off` ([why](#getting-512-mb-back-from-the-kernel)) |
 | The GPU only has ~7 GB | The kernel parameters above aren't applied: `cat /proc/cmdline` |
+| A one-off odd answer, a blank image or a NaN that doesn't happen again on a retry, with nothing in the logs | Possibly too little GPU voltage: see [rare wrong results](#rare-wrong-results-finding-a-gpu-voltage-fault) |
 | Slow, and the GPU shows 24 CUs | The CU layout isn't being restored at boot: check `bc250-cu-live-manager.service` |
 | The first message after a quiet spell takes 20-40 s | The start isn't saved or was changed (a skill or tool edit): `hermes llama-cache status` |
 | Hermes reports the wrong context size | `--alias` missing, or a stale entry in `~/.hermes/cache/endpoint_model_metadata.json` |
