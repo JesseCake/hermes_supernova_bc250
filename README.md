@@ -76,6 +76,14 @@ community:
 | [bc250-cu-live-manager](https://github.com/WinnieLV/bc250-cu-live-manager) | Turns on all 40 of the GPU's compute units (24 are enabled from the factory) and reapplies that at boot. See also [bc250-40cu-unlock](https://github.com/duggasco/bc250-40cu-unlock), which explains the registers and measured about 1.6x faster prompt processing |
 | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) | Adjusts the GPU clock with load (the stock firmware doesn't). I cap it at 2000 MHz, and raised the voltage there from the default 960 mV to 1000 mV after finding [rare wrong results](#rare-wrong-results-finding-a-gpu-voltage-fault). It throttles at 85 °C, and long prompts do reach that: see [heat](#heat-is-the-next-limit) |
 
+### Beyond language models
+
+The same board can train image models and paint video with them, using PyTorch over Vulkan. My
+[PyTorch guide](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration) covers the setup, and
+[where this could go](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration#where-this-could-go):
+bigger models, tighter memory, and what a second board would add. It can't share the GPU with
+llama-server, though: there isn't enough memory for both, so I stop one to run the other.
+
 ### Kernel parameters: letting the GPU use (almost) all the memory
 
 ```
